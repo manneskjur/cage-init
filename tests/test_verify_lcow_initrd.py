@@ -20,7 +20,8 @@ _SCRIPT = Path(__file__).resolve().parents[1] / "windows" / "verify-lcow-initrd.
 
 def _verify():
     spec = importlib.util.spec_from_file_location("cage_init_test_verify_lcow_initrd", _SCRIPT)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.verify

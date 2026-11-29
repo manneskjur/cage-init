@@ -479,7 +479,9 @@ class Guest:
         """Install *binary* and the shared libraries it loads, as resolved by ldd."""
         prefix = self.prefix
         if prefix is None:
-            raise RuntimeError(f"{binary} cannot be installed before the Debian prefix is unpacked")
+            raise RuntimeError(
+                f"{binary} cannot be installed before the Debian prefix is unpacked"
+            )
         self.add_file(guest, binary.read_bytes(), executable=True, origins=origins)
         for library in _ldd(binary, self.env):
             self.add_file(
@@ -596,7 +598,9 @@ def _make_variables(source: Path) -> dict[str, str]:
 def _guest_tree(guest: Guest, pins: dict, source: Path) -> None:
     prefix = guest.prefix
     if prefix is None:
-        raise RuntimeError("the guest tree cannot be assembled before the Debian prefix is unpacked")
+        raise RuntimeError(
+            "the guest tree cannot be assembled before the Debian prefix is unpacked"
+        )
     tree = guest.tree
     for directory in (
         "bin",

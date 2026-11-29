@@ -16,7 +16,8 @@ _SCRIPT = Path(__file__).resolve().parents[1] / "windows" / "build-lcow-initrd.p
 
 def _load():
     spec = importlib.util.spec_from_file_location("cage_init_test_build_lcow_initrd", _SCRIPT)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -196,7 +197,7 @@ def test_a_tampered_release_asset_is_refused(
     assets, pins = _release()
     assets[tampered] += b"\n"
     _serve(module, monkeypatch, assets)
-    with pytest.raises(RuntimeError, match="checksum mismatch|does not list|disagree"):
+    with pytest.raises(RuntimeError, match=r"checksum mismatch|does not list|disagree"):
         module.kernel_release(pins, tmp_path)
 
 

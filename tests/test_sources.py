@@ -146,7 +146,7 @@ def test_a_debian_file_that_differs_from_its_dsc_is_refused(tmp_path: Path) -> N
     index_url = next(url for url in server.files if url.endswith("srcfiles?fileinfo=1"))
     server.files[index_url] = server.files[index_url].replace(old_sha1.encode(), new_sha1.encode())
     assembly = _sources.Assembly(fetch=server, cache=tmp_path / "c")
-    with pytest.raises(_sources.SourceError, match="does not match its .dsc"):
+    with pytest.raises(_sources.SourceError, match=r"does not match its \.dsc"):
         _sources.debian_source(assembly, "debian:kmod=30+20221128-1", "kmod", "30+20221128-1")
 
 

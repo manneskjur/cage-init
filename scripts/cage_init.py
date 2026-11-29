@@ -129,11 +129,6 @@ def typecheck(_: argparse.Namespace) -> int:
     return 0
 
 
-def format_code(_: argparse.Namespace) -> int:
-    print("cage-init has no formatter")
-    return 0
-
-
 def test(args: argparse.Namespace) -> int:
     import pytest
 
@@ -172,7 +167,7 @@ def parser() -> argparse.ArgumentParser:
     test_command = subparsers.add_parser("test")
     test_command.add_argument("pytest_args", nargs="*")
     test_command.set_defaults(handler=test)
-    for name, handler in (("format", format_code), ("lint", lint), ("typecheck", typecheck)):
+    for name, handler in (("lint", lint), ("typecheck", typecheck)):
         subparsers.add_parser(name).set_defaults(handler=handler)
     return root
 

@@ -353,7 +353,7 @@ def test_an_initfs_the_links_cannot_account_for_is_refused(tmp_path: Path) -> No
 
 def test_an_unreadable_initfs_is_refused(tmp_path: Path) -> None:
     root = scratch(tmp_path, installed={})
-    with pytest.raises(SystemExit, match="no file could be read back out of initfs.ext4"):
+    with pytest.raises(SystemExit, match=r"no file could be read back out of initfs\.ext4"):
         _evidence(root)
 
 
@@ -368,7 +368,9 @@ def test_an_input_neither_the_sdks_nor_swiftpm_built_is_refused(tmp_path: Path) 
 def test_a_linked_sdk_input_the_installation_does_not_hold_is_refused(tmp_path: Path) -> None:
     root = scratch(tmp_path)
     (root / "sdk-resolved.txt").write_text("", encoding="utf-8")
-    with pytest.raises(SystemExit, match="vminitd: linked SDK input .*crt1.o resolves to no file"):
+    with pytest.raises(
+        SystemExit, match=r"vminitd: linked SDK input .*crt1\.o resolves to no file"
+    ):
         _evidence(root)
 
 
