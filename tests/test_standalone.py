@@ -54,7 +54,9 @@ def test_the_test_suite_passes_in_a_copy_of_the_unit_alone(tmp_path: Path) -> No
     shutil.copytree(
         UNIT,
         copy,
-        ignore=shutil.ignore_patterns(".local", "__pycache__", ".pytest_cache", "dist"),
+        ignore=shutil.ignore_patterns(
+            ".local", "__pycache__", ".pytest_cache", "dist", "CHANGELOG.md"
+        ),
     )
     # A standalone checkout is a Git clone: releases are packaged from what it tracks.
     for argv in (
