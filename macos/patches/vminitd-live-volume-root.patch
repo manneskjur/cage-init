@@ -1,0 +1,2080 @@
+diff --git a/Tests/VminitdCoreTests/CageLiveVolumesTests.swift b/Tests/VminitdCoreTests/CageLiveVolumesTests.swift
+new file mode 100644
+index 0000000..fd6f7b7
+--- /dev/null
++++ b/Tests/VminitdCoreTests/CageLiveVolumesTests.swift
+@@ -0,0 +1,887 @@
++//===----------------------------------------------------------------------===//
++// Copyright © 2026 Apple Inc. and the Containerization project authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//   https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++//===----------------------------------------------------------------------===//
++
++#if os(Linux)
++
++import Containerization
++import ContainerizationOCI
++import ContainerizationOS
++import Foundation
++import GRPCCore
++import LCShim
++import Logging
++import Testing
++
++#if canImport(Musl)
++import Musl
++#elseif canImport(Glibc)
++import Glibc
++#endif
++
++@testable import VminitdCore
++
++/// Whether `path` is the root of a mount, from statx. Reading the mount table to tell is
++/// not reliable here: the kernel lists it a page per read, and a table that other tests
++/// change between reads can miss a mount that is there.
++func isMountPoint(_ path: String) -> Bool {
++    let fd = open(path, RootfsResolver.oPath | O_NOFOLLOW | O_CLOEXEC)
++    guard fd >= 0 else { return false }
++    defer { close(fd) }
++    return CZ_is_mount_root(fd) == 1
++}
++
++/// Cage's live roots and live views. The tests that mount need CAP_SYS_ADMIN, ID-mapped
++/// tmpfs (Linux 6.3+) and util-linux's `unshare` and `nsenter`, so they are skipped
++/// without them; `cage_init.py macos test-patch` runs them as root in a privileged container.
++///
++/// Each test works in its own tmpfs, standing in for the VM's `/run/cage`, with its own
++/// `CageLiveVolumes` laid out beneath it. A "member" is a child in its own mount
++/// namespace made the way vmexec makes a container's: a slave copy of the VM's mounts,
++/// a read-only bind of its live root, and the rest of the VM's mounts dropped.
++///
++/// The suite is serialized: making a member copies this process's mount namespace, and a
++/// copy made while another test unmounts can make that unmount transiently busy.
++@Suite(.serialized)
++struct CageLiveVolumesTests {
++    private let log = Logger(label: "CageLiveVolumesTests")
++    private static let storage: UInt32 = 2000
++    private static let member: UInt32 = 3000
++    private static let unshare = "/usr/bin/unshare"
++    private static let nsenter = "/usr/bin/nsenter"
++
++    // MARK: - Fixtures
++
++    private static func makeTmpfs(at url: URL? = nil, flags: UInt = 0) throws -> URL {
++        let url = url ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
++        guard mount("tmpfs", url.path, "tmpfs", flags, nil) == 0, mount(nil, url.path, nil, UInt(MS_PRIVATE), nil) == 0 else {
++            try? FileManager.default.removeItem(at: url)
++            throw POSIXError(.EPERM)
++        }
++        return url
++    }
++
++    private static func removeTmpfs(_ url: URL) {
++        umount2(url.path, Int32(MNT_DETACH))
++        try? FileManager.default.removeItem(at: url)
++    }
++
++    private static let canStage: Bool = {
++        guard FileManager.default.isExecutableFile(atPath: unshare), FileManager.default.isExecutableFile(atPath: nsenter),
++            let base = try? makeTmpfs()
++        else { return false }
++        defer { removeTmpfs(base) }
++        guard let source = try? makeTmpfs(at: base.appending(path: "source")) else { return false }
++        defer { removeTmpfs(source) }
++        let fd = open(source.path, RootfsResolver.oPath | O_DIRECTORY | O_CLOEXEC)
++        guard fd >= 0 else { return false }
++        defer { close(fd) }
++        let mappings = [LinuxIDMapping(containerID: storage, hostID: member, size: 1)]
++        guard
++            let tree = try? MountIDMapping.makeView(
++                of: fd, source: source.path, mappings: (mappings, mappings, "probe"), set: 0, clear: 0, recursive: false,
++                context: "probe")
++        else { return false }
++        close(tree)
++        return true
++    }()
++
++    /// A `/run/cage` stand-in with its own live volumes.
++    private struct Sandbox {
++        let base: URL
++        let live: CageLiveVolumes
++
++        init() throws {
++            base = try CageLiveVolumesTests.makeTmpfs()
++            live = CageLiveVolumes(layout: .init(live: base.path + "/live", volumes: base.path + "/live-volumes"))
++        }
++
++        func rootPath(_ id: String, _ key: String = "r0") -> String { live.layout.live + "/\(id)/\(key)" }
++        func viewPath(_ id: String, _ leaf: String, key: String = "r0") -> String { rootPath(id, key) + "/" + leaf }
++        func sourcePath(_ attachment: String) -> String { live.layout.volumes + "/" + attachment }
++
++        /// Mounts a tmpfs source at `<volumes>/<attachment>`, as the host mounts a volume.
++        @discardableResult
++        func mountSource(_ attachment: String, flags: UInt = UInt(MS_NOSUID | MS_NODEV | MS_NOEXEC)) throws -> String {
++            let path = sourcePath(attachment)
++            _ = try CageLiveVolumesTests.makeTmpfs(at: URL(fileURLWithPath: path), flags: flags)
++            return path
++        }
++
++        func stageRoots(_ id: String, _ destinations: [String], log: Logger) throws -> ContainerizationOCI.Spec {
++            var spec = ContainerizationOCI.Spec()
++            spec.mounts = destinations.enumerated().map {
++                .init(type: CageLiveVolumes.rootType, source: "r\($0.offset)", destination: $0.element, options: [])
++            }
++            try live.stageRoots(id: id, spec: &spec, log: log)
++            return spec
++        }
++
++        func attach(_ source: String, _ destination: String, _ options: [String], log: Logger) throws {
++            try live.mountView(source: source, destination: destination, options: options, log: log)
++        }
++
++        func tearDown(_ ids: [String], log: Logger) {
++            for id in ids { live.removeRoots(id: id, log: log) }
++            if let names = try? FileManager.default.contentsOfDirectory(atPath: live.layout.volumes) {
++                for name in names { CageLiveVolumesTests.removeTmpfs(URL(fileURLWithPath: sourcePath(name))) }
++            }
++            CageLiveVolumesTests.removeTmpfs(base)
++        }
++    }
++
++    /// A process in its own mount namespace, made as vmexec makes a container's.
++    private final class Member {
++        let process = Process()
++        let bind: String
++        var pid: Int32 { process.processIdentifier }
++
++        /// Binds `root` read-only at a fresh path outside `base` in a slave copy of this
++        /// namespace, then lazily detaches `base`, as the pivot drops the VM's mounts.
++        init(root: String, base: URL) throws {
++            bind = FileManager.default.temporaryDirectory.appendingPathComponent("member-" + UUID().uuidString).path
++            try FileManager.default.createDirectory(atPath: bind, withIntermediateDirectories: true)
++            process.executableURL = URL(fileURLWithPath: CageLiveVolumesTests.unshare)
++            process.arguments = [
++                "-m", "--propagation", "slave", "--", "/bin/sh", "-c",
++                #"mount --rbind "$1" "$2" && mount -o remount,bind,ro "$2" && umount -l "$3" && exec sleep 600"#,
++                "sh", root, bind, base.path,
++            ]
++            try process.run()
++            try waitUntil("the member is set up") {
++                let mounts = try? CageLiveVolumesTests.mountinfo(pid: self.pid)
++                guard let mounts, let entry = mounts.first(where: { $0.mountPoint == self.bind }) else { return false }
++                return entry.options.contains("ro") && !mounts.contains { $0.mountPoint == base.path }
++            }
++        }
++
++        /// The path of `path` in the member's namespace, from this one.
++        func path(_ path: String) -> String { "/proc/\(pid)/root" + path }
++        func mounts() throws -> [MountInfo] { try CageLiveVolumesTests.mountinfo(pid: pid) }
++        func mount(at path: String) throws -> MountInfo? { try mounts().first { $0.mountPoint == path } }
++
++        func stop() {
++            kill(pid, SIGKILL)
++            process.waitUntilExit()
++            try? FileManager.default.removeItem(atPath: bind)
++        }
++    }
++
++    struct MountInfo {
++        let mountPoint: String
++        let options: [String]
++        let optionalFields: [String]
++        let fsType: String
++
++        var isShared: Bool { optionalFields.contains { $0.hasPrefix("shared:") } }
++        var isSlave: Bool { optionalFields.contains { $0.hasPrefix("master:") } }
++    }
++
++    private static func mountinfo(pid: Int32? = nil) throws -> [MountInfo] {
++        let file = pid.map { "/proc/\($0)/mountinfo" } ?? "/proc/self/mountinfo"
++        return try String(contentsOfFile: file, encoding: .utf8).split(separator: "\n").compactMap { line in
++            let fields = line.split(separator: " ").map(String.init)
++            guard fields.count > 6, let dash = fields.firstIndex(of: "-"), dash + 1 < fields.count else { return nil }
++            return MountInfo(
++                mountPoint: fields[4], options: fields[5].split(separator: ",").map(String.init),
++                optionalFields: Array(fields[6..<dash]), fsType: fields[dash + 1])
++        }
++    }
++
++    /// The mount table entry of `path`, which statx shows is a mount. The entry is read
++    /// again until it is listed, since a read of a table other tests change can miss it.
++    private static func entry(at path: String) throws -> MountInfo {
++        #expect(isMountPoint(path), "\(path) is a mount")
++        for _ in 0..<200 {
++            if let entry = try mountinfo().last(where: { $0.mountPoint == path }) { return entry }
++        }
++        Issue.record("\(path) is not in the mount table")
++        throw POSIXError(.ENOENT)
++    }
++
++    private static func waitUntil(_ what: String, _ condition: () -> Bool) throws {
++        for _ in 0..<500 {
++            if condition() { return }
++            usleep(10_000)
++        }
++        Issue.record("timed out waiting until \(what)")
++        throw POSIXError(.ETIMEDOUT)
++    }
++
++    /// The fields of a mount the staging can change, for comparison.
++    private static func describe(_ mounts: [ContainerizationOCI.Mount]) -> [String] {
++        mounts.map { "\($0.type) \($0.source) \($0.destination) \($0.options) \($0.uidMappings?.count ?? 0) \($0.gidMappings?.count ?? 0)" }
++    }
++
++    private static func owner(_ path: String) throws -> [UInt32] {
++        var st = stat()
++        guard stat(path, &st) == 0 else { throw POSIXError(.ENOENT) }
++        return [st.st_uid, st.st_gid]
++    }
++
++    private static func rpcError(_ body: () throws -> Void) -> RPCError? {
++        do {
++            try body()
++            return nil
++        } catch let error as RPCError {
++            return error
++        } catch {
++            Issue.record("expected an RPCError, got \(error)")
++            return nil
++        }
++    }
++
++    private static let mappedReadOnly = [
++        "ro", "nosuid", "nodev", "noexec", "cage-uidmap=\(storage):\(member):1", "cage-gidmap=\(storage):\(member):1",
++    ]
++
++    // MARK: - Propagation proof
++
++    /// The live root mechanism end to end: views made in the VM's namespace reach a member
++    /// through its read-only slave bind with their ID mapping and flags, leave it on
++    /// detach, report EBUSY while the member uses them, and never reach another member.
++    @Test(.enabled(if: canStage))
++    func viewsPropagateIntoTheMemberWithTheirMappingAndFlags() throws {
++        let sandbox = try Sandbox()
++        defer { sandbox.tearDown(["member-a", "member-b"], log: log) }
++        _ = try sandbox.stageRoots("member-a", ["/projects"], log: log)
++        // Member B's root exists before A is made, as every member's root exists in the
++        // VM's namespace when the runtime copies it.
++        _ = try sandbox.stageRoots("member-b", ["/projects"], log: log)
++
++        let mapped = try sandbox.mountSource("att-mapped")
++        try FileManager.default.createDirectory(atPath: mapped + "/dir", withIntermediateDirectories: true)
++        try Data("x".utf8).write(to: URL(fileURLWithPath: mapped + "/dir/file"))
++        for path in [mapped + "/dir", mapped + "/dir/file"] {
++            #expect(chown(path, Self.storage, Self.storage) == 0)
++        }
++        let plain = try sandbox.mountSource("att-plain")
++
++        let memberA = try Member(root: sandbox.rootPath("member-a"), base: sandbox.base)
++        defer { memberA.stop() }
++        let rootInA = try #require(try memberA.mount(at: memberA.bind))
++        #expect(rootInA.isSlave && !rootInA.isShared)
++        #expect(rootInA.options.contains("ro"))
++
++        // An ID-mapped read-only view.
++        try sandbox.attach(mapped, sandbox.viewPath("member-a", "mapped"), Self.mappedReadOnly, log: log)
++        let mappedInA = memberA.bind + "/mapped"
++        let mappedMount = try #require(try memberA.mount(at: mappedInA))
++        #expect(mappedMount.isSlave)
++        for option in ["ro", "nosuid", "nodev", "noexec", "idmapped"] {
++            #expect(mappedMount.options.contains(option), "\(option) in \(mappedMount.options)")
++        }
++        #expect(try Self.owner(memberA.path(mappedInA + "/dir/file")) == [Self.member, Self.member])
++        #expect(try Self.owner(mapped + "/dir/file") == [Self.storage, Self.storage])
++        #expect(open(memberA.path(mappedInA + "/dir/new"), O_WRONLY | O_CREAT | O_CLOEXEC, 0o644) == -1 && errno == EROFS)
++
++        // A plain read-write view: the source's noexec is cleared, and writes land on it.
++        try sandbox.attach(plain, sandbox.viewPath("member-a", "plain"), ["rw", "nosuid", "nodev"], log: log)
++        let plainInA = memberA.bind + "/plain"
++        let plainMount = try #require(try memberA.mount(at: plainInA))
++        #expect(plainMount.options.contains("rw") && !plainMount.options.contains("noexec"))
++        #expect(!plainMount.options.contains("idmapped"))
++        try Data("from-member".utf8).write(to: URL(fileURLWithPath: memberA.path(plainInA + "/written")))
++        #expect(try String(contentsOfFile: plain + "/written", encoding: .utf8) == "from-member")
++
++        // Detach removes the view from the member and the mount point from the root.
++        try sandbox.live.unmountView(path: sandbox.viewPath("member-a", "plain"), flags: 0, log: log)
++        #expect(try memberA.mount(at: plainInA) == nil)
++        #expect(!FileManager.default.fileExists(atPath: sandbox.viewPath("member-a", "plain")))
++
++        // A member working inside a view keeps it busy, and that is reported, not retried
++        // into success.
++        let holder = Process()
++        holder.executableURL = URL(fileURLWithPath: Self.nsenter)
++        holder.arguments = ["-t", "\(memberA.pid)", "-m", "--", "/bin/sh", "-c", #"cd "$1" && exec sleep 600"#, "sh", mappedInA]
++        try holder.run()
++        try Self.waitUntil("the holder is inside the view") {
++            (try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/\(holder.processIdentifier)/cwd")) == mappedInA
++        }
++        let busy = Self.rpcError {
++            try sandbox.live.unmountView(path: sandbox.viewPath("member-a", "mapped"), flags: 0, log: log)
++        }
++        #expect(busy?.code == .failedPrecondition)
++        #expect(busy?.message == "cage live view busy (EBUSY): \(sandbox.viewPath("member-a", "mapped"))")
++        #expect(try memberA.mount(at: mappedInA) != nil)
++        kill(holder.processIdentifier, SIGKILL)
++        holder.waitUntilExit()
++        try sandbox.live.unmountView(path: sandbox.viewPath("member-a", "mapped"), flags: 0, log: log)
++        #expect(try memberA.mount(at: mappedInA) == nil)
++
++        // A view for member B never reaches member A, though B's root was in A's copy of
++        // the VM's namespace; it does reach B.
++        let memberB = try Member(root: sandbox.rootPath("member-b"), base: sandbox.base)
++        defer { memberB.stop() }
++        try sandbox.attach(plain, sandbox.viewPath("member-b", "other"), ["ro", "nosuid", "nodev"], log: log)
++        #expect(try memberB.mount(at: memberB.bind + "/other") != nil)
++        #expect(try !memberA.mounts().contains { $0.mountPoint.hasSuffix("/other") })
++        #expect(try memberA.mounts().filter { $0.mountPoint.hasPrefix(memberA.bind + "/") }.isEmpty)
++    }
++
++    /// A rematerialized member's views travel in its spec: staged with its roots, before
++    /// the member exists, and carried into it by its bind of the root with their mapping
++    /// and flags. A strict detach then removes them as it removes any view.
++    @Test(.enabled(if: canStage))
++    func specCarriedViewsAreInAMemberMadeAfterStaging() throws {
++        let sandbox = try Sandbox()
++        defer { sandbox.tearDown(["member-a"], log: log) }
++        let mapped = try sandbox.mountSource("att-mapped")
++        try FileManager.default.createDirectory(atPath: mapped + "/dir", withIntermediateDirectories: true)
++        #expect(chown(mapped + "/dir", Self.storage, Self.storage) == 0)
++        let plain = try sandbox.mountSource("att-plain")
++
++        var spec = ContainerizationOCI.Spec()
++        spec.mounts = [
++            .init(type: "cage-live-root", source: "r0", destination: "/projects", options: []),
++            .init(type: "cage-live-root", source: "r1", destination: "/srv/state", options: []),
++            .init(type: "cage-live-view", source: mapped, destination: "/projects/mapped", options: Self.mappedReadOnly),
++            .init(type: "cage-live-view", source: plain, destination: "/srv/state/plain", options: ["rw", "nosuid", "nodev"]),
++        ]
++        try sandbox.live.stageRoots(id: "member-a", spec: &spec, log: log)
++        // The runtime sees only the roots' binds; the views are already in the roots.
++        #expect(spec.mounts.map(\.type) == ["none", "none"])
++        #expect(isMountPoint(sandbox.viewPath("member-a", "mapped")))
++        #expect(isMountPoint(sandbox.viewPath("member-a", "plain", key: "r1")))
++
++        // Made after staging, as vmexec makes the member after CreateProcess staged it.
++        let member = try Member(root: sandbox.rootPath("member-a"), base: sandbox.base)
++        defer { member.stop() }
++        let mappedInMember = member.bind + "/mapped"
++        let mappedMount = try #require(try member.mount(at: mappedInMember))
++        for option in ["ro", "nosuid", "nodev", "noexec", "idmapped"] {
++            #expect(mappedMount.options.contains(option), "\(option) in \(mappedMount.options)")
++        }
++        #expect(try Self.owner(member.path(mappedInMember + "/dir")) == [Self.member, Self.member])
++        #expect(open(member.path(mappedInMember + "/new"), O_WRONLY | O_CREAT | O_CLOEXEC, 0o644) == -1 && errno == EROFS)
++
++        // The root's bind is read-only at its top only: the plain view stays writable.
++        let plainMember = try Member(root: sandbox.rootPath("member-a", "r1"), base: sandbox.base)
++        defer { plainMember.stop() }
++        let plainInMember = plainMember.bind + "/plain"
++        let plainMount = try #require(try plainMember.mount(at: plainInMember))
++        #expect(plainMount.options.contains("rw") && !plainMount.options.contains("idmapped"))
++        try Data("carried".utf8).write(to: URL(fileURLWithPath: plainMember.path(plainInMember + "/written")))
++        #expect(try String(contentsOfFile: plain + "/written", encoding: .utf8) == "carried")
++
++        // Carried views are registered: a source with one is busy, a detach removes it.
++        let busy = Self.rpcError { try sandbox.live.unmountSource(path: plain, flags: 0, log: log) }
++        #expect(busy?.code == .failedPrecondition)
++        try sandbox.live.unmountView(path: sandbox.viewPath("member-a", "mapped"), flags: 0, log: log)
++        #expect(try member.mount(at: mappedInMember) == nil)
++    }
++
++    @Test(.enabled(if: canStage))
++    func aSpecCarriedViewThatCannotBeBuiltFailsTheStagingAndLeavesNothing() throws {
++        let sandbox = try Sandbox()
++        defer { sandbox.tearDown(["ctr"], log: log) }
++        let good = try sandbox.mountSource("att-good")
++        // A directory at the source path that is not a mount root.
++        let unmounted = sandbox.sourcePath("att-unmounted")
++        try FileManager.default.createDirectory(atPath: unmounted, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(atPath: unmounted) }
++        var spec = ContainerizationOCI.Spec()
++        spec.mounts = [
++            .init(type: "cage-live-root", source: "r0", destination: "/projects", options: []),
++            .init(type: "cage-live-view", source: good, destination: "/projects/good", options: ["ro", "nosuid", "nodev"]),
++            .init(type: "cage-live-view", source: unmounted, destination: "/projects/bad", options: ["ro", "nosuid", "nodev"]),
++        ]
++        let before = Self.describe(spec.mounts)
++        let refused = Self.rpcError {
++            try MountVolumeSubpaths.stage(id: "ctr", spec: &spec, root: sandbox.base.appending(path: "subpaths"), live: sandbox.live, log: log)
++        }
++        #expect(refused?.code == .failedPrecondition)
++        #expect(refused?.message.contains("is not a mount root") == true)
++        // The roots and the view already built went with the failure.
++        #expect(!isMountPoint(sandbox.rootPath("ctr")))
++        #expect(!FileManager.default.fileExists(atPath: sandbox.live.layout.live + "/ctr"))
++        #expect(Self.describe(spec.mounts) == before)
++        // Nothing still references the good source.
++        try sandbox.live.unmountSource(path: good, flags: 0, log: log)
++        #expect(!isMountPoint(good))
++    }
++
++    // MARK: - Golden encodings
++
++    /// The encodings Cage's bridge sends; its tests hold the same vectors.
++    @Test func goldenEncodingsParse() throws {
++        let live = CageLiveVolumes(layout: .init())
++        #expect(live.layout.live == "/run/cage/live" && live.layout.volumes == "/run/cage/live-volumes")
++
++        let mappedView = Com_Apple_Containerization_Sandbox_V3_MountRequest.with {
++            $0.type = "cage-live-view"
++            $0.source = "/run/cage/live-volumes/att-01HZX"
++            $0.destination = "/run/cage/live/ctr-1/r0/01HZXPROJECT"
++            $0.options = ["ro", "nosuid", "nodev", "noexec", "cage-uidmap=2000:1001:1", "cage-gidmap=2000:1001:1"]
++        }
++        #expect(mappedView.type == CageLiveVolumes.viewType)
++        #expect(try live.parseSourcePath(mappedView.source) == "att-01HZX")
++        #expect(try live.parseViewPath(mappedView.destination) == .init(containerID: "ctr-1", key: "r0", leaf: "01HZXPROJECT"))
++        #expect(
++            try CageLiveVolumes.parseViewOptions(mappedView.options)
++                == .init(readOnly: true, noexec: true, uidMap: (2000, 1001), gidMap: (2000, 1001)))
++
++        let plainView = Com_Apple_Containerization_Sandbox_V3_MountRequest.with {
++            $0.type = "cage-live-view"
++            $0.source = "/run/cage/live-volumes/att-02"
++            $0.destination = "/run/cage/live/ctr-1/r1/state"
++            $0.options = ["rw", "nosuid", "nodev"]
++        }
++        #expect(try live.parseViewPath(plainView.destination) == .init(containerID: "ctr-1", key: "r1", leaf: "state"))
++        #expect(try CageLiveVolumes.parseViewOptions(plainView.options) == .init(readOnly: false, noexec: false, uidMap: nil, gidMap: nil))
++
++        // A rematerialized member's view carried in its spec (bridge vector
++        // `live_view_spec_mounts`): the member's target, the same source and options.
++        let carried = ContainerizationOCI.Mount(
++            type: "cage-live-view", source: "/run/cage/live-volumes/live-0001", destination: "/projects/01JD5K8Z",
++            options: ["rw", "nosuid", "nodev", "noexec", "cage-uidmap=2000:1001:1", "cage-gidmap=2000:1001:1"])
++        let parsed = try live.carriedView(carried, keyOfDestination: ["/projects": "r0", "/srv/jupyter/project-state": "r1"])
++        #expect(parsed.key == "r0" && parsed.leaf == "01JD5K8Z")
++        #expect(live.viewPath(id: "0F3A6C1E-5B7D-4E2A-9C11-2B4D6E8F0A13", key: parsed.key, leaf: parsed.leaf)
++            == "/run/cage/live/0F3A6C1E-5B7D-4E2A-9C11-2B4D6E8F0A13/r0/01JD5K8Z")
++        #expect(
++            try CageLiveVolumes.parseViewOptions(parsed.options)
++                == .init(readOnly: false, noexec: true, uidMap: (2000, 1001), gidMap: (2000, 1001)))
++
++        #expect(CageLiveVolumes.rootType == "cage-live-root")
++        #expect(CageLiveVolumes.rootBindOptions == ["rbind", "ro", "nosuid", "nodev", "noexec"])
++        #expect(CageLiveVolumes.rootTmpfsData == "mode=0755,size=64k,nr_inodes=1024")
++        #expect(CageLiveVolumes.maxRoots == 8)
++    }
++
++    // MARK: - Live roots
++
++    @Test(.enabled(if: canStage))
++    func stagesLiveRootsAsSharedTmpfsWithTheSubpathStagingAndRemovesThem() throws {
++        let sandbox = try Sandbox()
++        defer { sandbox.tearDown(["ctr"], log: log) }
++        let staging = sandbox.base.appending(path: "subpaths")
++        var spec = ContainerizationOCI.Spec()
++        spec.mounts = [
++            .init(type: "cage-live-root", source: "r0", destination: "/projects", options: []),
++            .init(type: "none", source: "/etc", destination: "/plain", options: ["bind"]),
++            .init(type: "cage-live-root", source: "r1", destination: "/srv/jupyter/project-state", options: []),
++        ]
++        try MountVolumeSubpaths.stage(id: "ctr", spec: &spec, root: staging, live: sandbox.live, log: log)
++
++        let expected: [ContainerizationOCI.Mount] = [
++            .init(type: "none", source: sandbox.rootPath("ctr", "r0"), destination: "/projects", options: ["rbind", "ro", "nosuid", "nodev", "noexec"]),
++            .init(type: "none", source: "/etc", destination: "/plain", options: ["bind"]),
++            .init(
++                type: "none", source: sandbox.rootPath("ctr", "r1"), destination: "/srv/jupyter/project-state",
++                options: ["rbind", "ro", "nosuid", "nodev", "noexec"]),
++        ]
++        #expect(Self.describe(spec.mounts) == Self.describe(expected))
++        // Live roots alone do not create the subpath staging directory.
++        #expect(!FileManager.default.fileExists(atPath: staging.appending(path: "ctr").path))
++        for key in ["r0", "r1"] {
++            let root = try Self.entry(at: sandbox.rootPath("ctr", key))
++            #expect(root.fsType == "tmpfs")
++            #expect(root.isShared)
++            for option in ["rw", "nosuid", "nodev", "noexec"] {
++                #expect(root.options.contains(option), "\(option) in \(root.options)")
++            }
++        }
++
++        MountVolumeSubpaths.remove(id: "ctr", root: staging, live: sandbox.live, log: log)
++        #expect(!isMountPoint(sandbox.rootPath("ctr", "r0")) && !isMountPoint(sandbox.rootPath("ctr", "r1")))
++        #expect(!FileManager.default.fileExists(atPath: sandbox.live.layout.live + "/ctr"))
++        // A container without roots, or removed twice, is a no-op.
++        MountVolumeSubpaths.remove(id: "ctr", root: staging, live: sandbox.live, log: log)
++    }
++
++    @Test(.enabled(if: canStage))
++    func aSecondStagingForTheSameContainerIsRefusedAndKeepsTheFirst() throws {
++        let sandbox = try Sandbox()
++        defer { sandbox.tearDown(["ctr"], log: log) }
++        _ = try sandbox.stageRoots("ctr", ["/projects"], log: log)
++        let again = Self.rpcError { _ = try sandbox.stageRoots("ctr", ["/other"], log: log) }
++        #expect(again?.code == .alreadyExists)
++        #expect(isMountPoint(sandbox.rootPath("ctr")))
++    }
++
++    @Test(.enabled(if: canStage))
++    func aSubpathFailureAlsoRemovesTheLiveRoots() throws {
++        let sandbox = try Sandbox()
++        defer { sandbox.tearDown(["ctr"], log: log) }
++        let volume = sandbox.base.appending(path: "volume")
++        try FileManager.default.createDirectory(at: volume, withIntermediateDirectories: true)
++        try Data("x".utf8).write(to: volume.appending(path: "file"))
++        var spec = ContainerizationOCI.Spec()
++        spec.mounts = [
++            .init(type: "cage-live-root", source: "r0", destination: "/projects", options: []),
++            .init(type: "none", source: volume.path, destination: "/bad", options: ["bind", VolumeSubpath.toMountOption("file/x")]),
++        ]
++        #expect(throws: (any Error).self) {
++            try MountVolumeSubpaths.stage(id: "ctr", spec: &spec, root: sandbox.base.appending(path: "subpaths"), live: sandbox.live, log: log)
++        }
++        #expect(!isMountPoint(sandbox.rootPath("ctr")))
++        #expect(!FileManager.default.fileExists(atPath: sandbox.live.layout.live + "/ctr"))
++        // Nothing is registered: a view on the removed root is refused.
++        let refused = Self.rpcError {
++            try sandbox.attach(sandbox.sourcePath("a"), sandbox.viewPath("ctr", "v"), ["ro", "nosuid", "nodev"], log: log)
++        }
++        #expect(refused?.code == .notFound)
++    }
++
++    /// Declarations are refused before anything is created, so these need no privilege.
++    @Test func badRootDeclarationsAreRefusedBeforeAnythingIsCreated() throws {
++        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
++        let live = CageLiveVolumes(layout: .init(live: base + "/live", volumes: base + "/live-volumes"))
++        func root(_ key: String, _ destination: String, options: [String] = []) -> ContainerizationOCI.Mount {
++            .init(type: "cage-live-root", source: key, destination: destination, options: options)
++        }
++        func view(_ source: String, _ destination: String, _ options: [String] = ["ro", "nosuid", "nodev"]) -> ContainerizationOCI.Mount {
++            .init(type: "cage-live-view", source: source, destination: destination, options: options)
++        }
++        var mapped = root("r0", "/a")
++        mapped.uidMappings = [LinuxIDMapping(containerID: 0, hostID: 0, size: 1)]
++        mapped.gidMappings = [LinuxIDMapping(containerID: 0, hostID: 0, size: 1)]
++        var mappedView = view("/run/cage/live-volumes/att", "/projects/leaf")
++        mappedView.uidMappings = [LinuxIDMapping(containerID: 2000, hostID: 1001, size: 1)]
++        mappedView.gidMappings = [LinuxIDMapping(containerID: 2000, hostID: 1001, size: 1)]
++        let refusals: [(String, String, [ContainerizationOCI.Mount])] = [
++            ("duplicate key", "ctr", [root("r0", "/a"), root("r0", "/b")]),
++            ("duplicate destination", "ctr", [root("r0", "/a"), root("r1", "/a")]),
++            ("too many roots", "ctr", (0...8).map { root("r\($0)", "/d\($0)") }),
++            ("options", "ctr", [root("r0", "/a", options: ["ro"])]),
++            ("mappings", "ctr", [mapped]),
++            ("a view in a spec without a root", "ctr", [view("/run/cage/live-volumes/att", "/y/leaf")]),
++            ("a spec view outside every root", "ctr", [root("r0", "/projects"), view("/run/cage/live-volumes/att", "/other/leaf")]),
++            ("a spec view at the root itself", "ctr", [root("r0", "/projects"), view("/run/cage/live-volumes/att", "/projects")]),
++            ("a spec view nested in a root", "ctr", [root("r0", "/projects"), view("/run/cage/live-volumes/att", "/projects/a/b")]),
++            ("a spec view with a bad leaf", "ctr", [root("r0", "/projects"), view("/run/cage/live-volumes/att", "/projects/.hidden")]),
++            ("a spec view sharing a prefix", "ctr", [root("r0", "/projects"), view("/run/cage/live-volumes/att", "/projectsx/leaf")]),
++            (
++                "a spec view of another spec's root", "ctr",
++                [root("r0", "/srv/jupyter/project-state"), view("/run/cage/live-volumes/att", "/projects/leaf")]
++            ),
++            ("a spec view source outside live-volumes", "ctr", [root("r0", "/projects"), view("/run/volumes/att", "/projects/leaf")]),
++            (
++                "a spec view with a bad option", "ctr",
++                [root("r0", "/projects"), view("/run/cage/live-volumes/att", "/projects/leaf", ["ro", "nosuid", "nodev", "rbind"])]
++            ),
++            (
++                "a spec view without nodev", "ctr",
++                [root("r0", "/projects"), view("/run/cage/live-volumes/att", "/projects/leaf", ["ro", "nosuid"])]
++            ),
++            ("a spec view with ID mapping fields", "ctr", [root("r0", "/projects"), mappedView]),
++            (
++                "a duplicate spec view leaf", "ctr",
++                [
++                    root("r0", "/projects"), view("/run/cage/live-volumes/a", "/projects/leaf"),
++                    view("/run/cage/live-volumes/b", "/projects/leaf"),
++                ]
++            ),
++        ]
++        + ["", "r", "r100", "x0", "R0", "r0a", "r-1", "r 1"].map { ("key \($0)", "ctr", [root($0, "/a")]) }
++        + ["", ".", "..", "a/b", "a b", String(repeating: "a", count: 129), "ctr\u{0}"].map { ("container \($0)", $0, [root("r0", "/a")]) }
++        + ["", "a", "/", "/a/", "//a", "/a//b", "/a/../b", "/a/./b", "/a/.", "/.."].map { ("destination \($0)", "ctr", [root("r0", $0)]) }
++        for (name, id, mounts) in refusals {
++            var spec = ContainerizationOCI.Spec()
++            spec.mounts = mounts
++            let before = spec.mounts
++            let refused = Self.rpcError { try live.stageRoots(id: id, spec: &spec, log: log) }
++            #expect(refused?.code == .invalidArgument, "\(name)")
++            #expect(Self.describe(spec.mounts) == Self.describe(before), "\(name)")
++        }
++        #expect(!FileManager.default.fileExists(atPath: base))
++
++        // The limits themselves are accepted by validation.
++        #expect(CageLiveVolumes.isValidKey("r0") && CageLiveVolumes.isValidKey("r99"))
++        #expect(CageLiveVolumes.isValidID(String(repeating: "a", count: 128)) && CageLiveVolumes.isValidID("a.b_c-D9"))
++        #expect(CageLiveVolumes.isValidRootDestination("/projects") && CageLiveVolumes.isValidRootDestination("/srv/jupyter/project-state"))
++
++        // A spec without live roots is unchanged and needs no valid container ID.
++        var plain = ContainerizationOCI.Spec()
++        plain.mounts = [.init(type: "none", source: "/etc", destination: "/etc", options: ["bind"])]
++        try live.stageRoots(id: "not/valid", spec: &plain, log: log)
++        #expect(plain.mounts[0].source == "/etc")
++    }
++
++    // MARK: - RPC routing
++
++    @Test func theMountRPCRefusesRootsAndForeignMountsIntoTheLiveRoots() throws {
++        let live = CageLiveVolumes(layout: .init())
++        func request(_ type: String, _ destination: String) -> Com_Apple_Containerization_Sandbox_V3_MountRequest {
++            .with {
++                $0.type = type
++                $0.source = "/dev/vdb"
++                $0.destination = destination
++                $0.options = []
++            }
++        }
++        #expect(Self.rpcError { _ = try live.handleMount(request("cage-live-root", "/projects"), log: log) }?.code == .invalidArgument)
++        for destination in ["/run/cage/live", "/run/cage/live/ctr/r0/x", "/run/cage/live/../live/ctr/r0/x", "/run//cage/live/x"] {
++            #expect(Self.rpcError { _ = try live.handleMount(request("ext4", destination), log: log) }?.code == .invalidArgument, "\(destination)")
++        }
++        // A live volume source, and anything else, is mounted as upstream mounts it.
++        #expect(try !live.handleMount(request("ext4", "/run/cage/live-volumes/att"), log: log))
++        #expect(try !live.handleMount(request("ext4", "/run/cage/liveX"), log: log))
++        #expect(try !live.handleMount(request("virtiofs", "/run/volumes/v"), log: log))
++
++        // An Umount outside both is upstream's; a non-canonical path beneath either is refused.
++        func umount(_ path: String, _ flags: Int32 = 0) -> Com_Apple_Containerization_Sandbox_V3_UmountRequest {
++            .with {
++                $0.path = path
++                $0.flags = flags
++            }
++        }
++        #expect(try !live.handleUmount(umount("/run/volumes/v"), log: log))
++        #expect(try !live.handleUmount(umount("/run/cage/live-volumesX"), log: log))
++        // A path that only names the live roots before normalisation is not beneath them.
++        #expect(try !live.handleUmount(umount("/run/cage/live-volumes/../x"), log: log))
++        for path in [
++            "/run/cage/live", "/run/cage/live/ctr", "/run/cage/live/ctr/r0", "/run/cage/live/x/../ctr/r0/leaf",
++            "/run//cage/live/ctr/r0/leaf", "/run/cage/live/ctr/r0/leaf/", "/run/cage/live-volumes", "/run/cage/live-volumes/a/b",
++        ] {
++            #expect(Self.rpcError { _ = try live.handleUmount(umount(path), log: log) }?.code == .invalidArgument, "\(path)")
++        }
++        // Only 0 and MNT_DETACH are accepted.
++        for flags: Int32 in [1, 4, 8, 3] {
++            #expect(Self.rpcError { _ = try live.handleUmount(umount("/run/cage/live/ctr/r0/leaf", flags), log: log) }?.code == .invalidArgument)
++            #expect(Self.rpcError { _ = try live.handleUmount(umount("/run/cage/live-volumes/att", flags), log: log) }?.code == .invalidArgument)
++        }
++    }
++
++    @Test func relativePathsAndPathsThroughProcAreRefusedBeforeRouting() throws {
++        let live = CageLiveVolumes(layout: .init())
++        func mount(_ type: String, _ destination: String) -> Com_Apple_Containerization_Sandbox_V3_MountRequest {
++            .with {
++                $0.type = type
++                $0.source = "/dev/vdb"
++                $0.destination = destination
++                $0.options = []
++            }
++        }
++        func umount(_ path: String) -> Com_Apple_Containerization_Sandbox_V3_UmountRequest {
++            .with {
++                $0.path = path
++                $0.flags = 0
++            }
++        }
++        // Lexically these are not beneath the live roots or sources, yet each could
++        // resolve there: relative to the agent's cwd, or through another task's root.
++        let bypasses = [
++            "run/cage/live/ctr/r0/leaf", "./run/cage/live/ctr/r0/leaf", "run/cage/live-volumes/att",
++            "/proc/1/root/run/cage/live/ctr/r0/leaf", "/proc/self/root/run/cage/live-volumes/att",
++            "/proc", "/run/../proc/1/root/run/cage/live", "", "projects",
++        ]
++        for path in bypasses {
++            for type in ["ext4", "cage-live-view", "virtiofs"] {
++                let error = Self.rpcError { _ = try live.handleMount(mount(type, path), log: log) }
++                #expect(error?.code == .invalidArgument, "\(type) \(path)")
++            }
++            #expect(Self.rpcError { _ = try live.handleUmount(umount(path), log: log) }?.code == .invalidArgument, "\(path)")
++        }
++        // A sibling of /proc is upstream's.
++        #expect(try !live.handleMount(mount("ext4", "/procfs/x"), log: log))
++        #expect(try !live.handleUmount(umount("/procfs/x"), log: log))
++    }
++
++    // MARK: - View validation
++
++    @Test func viewOptionsComeFromTheAllowlist() throws {
++        let valid: [([String], CageLiveVolumes.ViewOptions)] = [
++            (["ro", "nosuid", "nodev"], .init(readOnly: true, noexec: false, uidMap: nil, gidMap: nil)),
++            (["nodev", "rw", "noexec", "nosuid"], .init(readOnly: false, noexec: true, uidMap: nil, gidMap: nil)),
++            (
++                ["rw", "nosuid", "nodev", "cage-gidmap=0:4294967295:1", "cage-uidmap=4294967295:0:1"],
++                .init(readOnly: false, noexec: false, uidMap: (4_294_967_295, 0), gidMap: (0, 4_294_967_295))
++            ),
++        ]
++        for (options, expected) in valid {
++            #expect(try CageLiveVolumes.parseViewOptions(options) == expected, "\(options)")
++        }
++        let base = ["ro", "nosuid", "nodev"]
++        let map = ["cage-uidmap=2000:3000:1", "cage-gidmap=2000:3000:1"]
++        let refused: [[String]] = [
++            [], ["nosuid", "nodev"], ["ro", "rw", "nosuid", "nodev"], ["ro", "nodev"], ["ro", "nosuid"],
++            base + ["ro"], base + ["noexec", "noexec"], base + map + [map[0]],
++            base + ["exec"], base + ["suid"], base + ["dev"], base + ["bind"], base + ["rbind"], base + ["noatime"],
++            base + ["rshared"], base + ["subpath=a"], base + ["ro=1"], base + ["nosuid=0"], base + ["mode=0755"],
++            base + [map[0]], base + [map[1]],
++        ]
++        + ["", "2000:3000", "2000:3000:2", "2000:3000:0", "2000:3000:1:1", "-1:3000:1", "+2000:3000:1", "02000:3000:1",
++           "2000:03000:1", "4294967296:1:1", "a:b:1", " 2000:3000:1", "2000::1", "2000:3000:01"].map {
++            base + ["cage-uidmap=\($0)", map[1]]
++        } + [base + ["cage-uidmap", map[1]]]
++        for options in refused {
++            #expect(Self.rpcError { _ = try CageLiveVolumes.parseViewOptions(options) }?.code == .invalidArgument, "\(options)")
++        }
++    }
++
++    @Test func viewAndSourcePathsAreExact() throws {
++        let live = CageLiveVolumes(layout: .init())
++        for leaf in ["a", "0", "A.b_c-d", "a" + String(repeating: "b", count: 63)] {
++            #expect(try live.parseViewPath("/run/cage/live/ctr/r0/\(leaf)").leaf == leaf)
++        }
++        for path in [
++            "/run/cage/live/ctr/r0", "/run/cage/live/ctr/r0/a/b", "/run/cage/live/ctr/r0/", "/run/cage/live//r0/a",
++            "/run/cage/live/../r0/a", "/run/cage/live/./r0/a", "/run/cage/live/ctr/x0/a", "/run/cage/live/ctr/r100/a",
++            "/run/cage/live/ctr/r0/.a", "/run/cage/live/ctr/r0/-a", "/run/cage/live/ctr/r0/_a", "/run/cage/live/ctr/r0/..",
++            "/run/cage/live/ctr/r0/a b", "/run/cage/live/ctr/r0/" + String(repeating: "a", count: 65), "/run/cage/liveX/ctr/r0/a",
++            "/tmp/ctr/r0/a", "run/cage/live/ctr/r0/a",
++        ] {
++            #expect(Self.rpcError { _ = try live.parseViewPath(path) }?.code == .invalidArgument, "\(path)")
++        }
++        #expect(try live.parseSourcePath("/run/cage/live-volumes/att.1_x-Y") == "att.1_x-Y")
++        for path in [
++            "/run/cage/live-volumes", "/run/cage/live-volumes/", "/run/cage/live-volumes/a/b", "/run/cage/live-volumes/..",
++            "/run/cage/live-volumes/.", "/run/volumes/a", "/run/cage/live/a", "/run/cage/live-volumes/a b",
++            "/run/cage/live-volumes/" + String(repeating: "a", count: 129),
++        ] {
++            #expect(Self.rpcError { _ = try live.parseSourcePath(path) }?.code == .invalidArgument, "\(path)")
++        }
++    }
++
++    @Test(.enabled(if: canStage))
++    func viewsAreRefusedWithoutARegisteredRootOrAMountedSource() throws {
++        let sandbox = try Sandbox()
++        defer { sandbox.tearDown(["ctr"], log: log) }
++        _ = try sandbox.stageRoots("ctr", ["/projects"], log: log)
++        let source = try sandbox.mountSource("att")
++        let options = ["ro", "nosuid", "nodev"]
++
++        // An unregistered root or key.
++        for destination in [sandbox.viewPath("other", "v"), sandbox.viewPath("ctr", "v", key: "r1")] {
++            #expect(Self.rpcError { try sandbox.attach(source, destination, options, log: log) }?.code == .notFound)
++        }
++        // A source that is missing, not a mount root, or a symlink.
++        #expect(Self.rpcError { try sandbox.attach(sandbox.sourcePath("missing"), sandbox.viewPath("ctr", "v"), options, log: log) }?.code == .failedPrecondition)
++        try FileManager.default.createDirectory(atPath: sandbox.sourcePath("plain-dir"), withIntermediateDirectories: true)
++        let notRoot = Self.rpcError { try sandbox.attach(sandbox.sourcePath("plain-dir"), sandbox.viewPath("ctr", "v"), options, log: log) }
++        #expect(notRoot?.code == .failedPrecondition)
++        #expect(notRoot?.message.contains("is not a mount root") == true)
++        try FileManager.default.createSymbolicLink(atPath: sandbox.sourcePath("link"), withDestinationPath: source)
++        #expect(Self.rpcError { try sandbox.attach(sandbox.sourcePath("link"), sandbox.viewPath("ctr", "v"), options, log: log) }?.code == .invalidArgument)
++        // A source outside the live volumes, and invalid options, are refused before anything else.
++        #expect(Self.rpcError { try sandbox.attach(sandbox.base.path, sandbox.viewPath("ctr", "v"), options, log: log) }?.code == .invalidArgument)
++        #expect(Self.rpcError { try sandbox.attach(source, sandbox.viewPath("ctr", "v"), ["ro", "nosuid"], log: log) }?.code == .invalidArgument)
++        // None of these left a mount point behind.
++        #expect(!FileManager.default.fileExists(atPath: sandbox.viewPath("ctr", "v")))
++    }
++
++    @Test(.enabled(if: canStage))
++    func plantedSymlinksAndExistingMountsAreRefused() throws {
++        let sandbox = try Sandbox()
++        defer { sandbox.tearDown(["ctr"], log: log) }
++        _ = try sandbox.stageRoots("ctr", ["/projects"], log: log)
++        let source = try sandbox.mountSource("att")
++        let options = ["ro", "nosuid", "nodev"]
++
++        // A symlink planted at the leaf is never followed.
++        let elsewhere = sandbox.base.appending(path: "elsewhere").path
++        try FileManager.default.createDirectory(atPath: elsewhere, withIntermediateDirectories: true)
++        try FileManager.default.createSymbolicLink(atPath: sandbox.viewPath("ctr", "link"), withDestinationPath: elsewhere)
++        #expect(Self.rpcError { try sandbox.attach(source, sandbox.viewPath("ctr", "link"), options, log: log) }?.code == .invalidArgument)
++        #expect(!isMountPoint(elsewhere))
++        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: sandbox.viewPath("ctr", "link"))) == elsewhere)
++        // ... nor on detach.
++        #expect(Self.rpcError { try sandbox.live.unmountView(path: sandbox.viewPath("ctr", "link"), flags: 0, log: log) }?.code == .invalidArgument)
++
++        // A leaf that is already a view, or a mount made some other way, is refused.
++        try sandbox.attach(source, sandbox.viewPath("ctr", "v"), options, log: log)
++        #expect(Self.rpcError { try sandbox.attach(source, sandbox.viewPath("ctr", "v"), options, log: log) }?.code == .alreadyExists)
++        let foreign = sandbox.viewPath("ctr", "foreign")
++        _ = try Self.makeTmpfs(at: URL(fileURLWithPath: foreign))
++        try Data("foreign".utf8).write(to: URL(fileURLWithPath: foreign + "/marker"))
++        #expect(Self.rpcError { try sandbox.attach(source, foreign, options, log: log) }?.code == .alreadyExists)
++        // Nothing was stacked on it: the foreign mount is still what the path shows.
++        #expect(FileManager.default.fileExists(atPath: foreign + "/marker"))
++        umount2(foreign, Int32(MNT_DETACH))
++    }
++
++    @Test(.enabled(if: canStage))
++    func sourcesAndViewsUnmountStrictlyAndIdempotently() throws {
++        let sandbox = try Sandbox()
++        defer { sandbox.tearDown(["ctr"], log: log) }
++        _ = try sandbox.stageRoots("ctr", ["/projects"], log: log)
++        let source = try sandbox.mountSource("att")
++        try sandbox.attach(source, sandbox.viewPath("ctr", "a"), ["ro", "nosuid", "nodev"], log: log)
++        try sandbox.attach(source, sandbox.viewPath("ctr", "b"), Self.mappedReadOnly, log: log)
++
++        // The source is refused while its views remain.
++        let busy = Self.rpcError { try sandbox.live.unmountSource(path: source, flags: Int32(MNT_DETACH), log: log) }
++        #expect(busy?.code == .failedPrecondition)
++        #expect(busy?.message == "cage live volume busy: 2 views remain: att")
++        #expect(isMountPoint(source))
++
++        // A view held open is busy without MNT_DETACH and detached with it.
++        let held = open(sandbox.viewPath("ctr", "a"), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
++        #expect(held >= 0)
++        let viewBusy = Self.rpcError { try sandbox.live.unmountView(path: sandbox.viewPath("ctr", "a"), flags: 0, log: log) }
++        #expect(viewBusy?.code == .failedPrecondition)
++        #expect(viewBusy?.message == "cage live view busy (EBUSY): \(sandbox.viewPath("ctr", "a"))")
++        try sandbox.live.unmountView(path: sandbox.viewPath("ctr", "a"), flags: Int32(MNT_DETACH), log: log)
++        close(held)
++        #expect(!isMountPoint(sandbox.viewPath("ctr", "a")))
++        #expect(!FileManager.default.fileExists(atPath: sandbox.viewPath("ctr", "a")))
++        #expect(Self.rpcError { try sandbox.live.unmountSource(path: source, flags: 0, log: log) }?.message == "cage live volume busy: 1 views remain: att")
++
++        // Detaching what is not there succeeds: an absent leaf, a plain directory, a view
++        // already detached, an unregistered root.
++        try sandbox.live.unmountView(path: sandbox.viewPath("ctr", "a"), flags: 0, log: log)
++        try sandbox.live.unmountView(path: sandbox.viewPath("ctr", "never"), flags: 0, log: log)
++        try FileManager.default.createDirectory(atPath: sandbox.viewPath("ctr", "dir"), withIntermediateDirectories: false)
++        try sandbox.live.unmountView(path: sandbox.viewPath("ctr", "dir"), flags: 0, log: log)
++        #expect(!FileManager.default.fileExists(atPath: sandbox.viewPath("ctr", "dir")))
++        try sandbox.live.unmountView(path: sandbox.viewPath("gone", "a"), flags: 0, log: log)
++
++        // Once the last view is detached the source unmounts, and again is a no-op.
++        try sandbox.live.unmountView(path: sandbox.viewPath("ctr", "b"), flags: 0, log: log)
++        try sandbox.live.unmountSource(path: source, flags: 0, log: log)
++        #expect(!isMountPoint(source))
++        #expect(!FileManager.default.fileExists(atPath: source))
++        try sandbox.live.unmountSource(path: source, flags: 0, log: log)
++        try sandbox.live.unmountSource(path: sandbox.sourcePath("never"), flags: 0, log: log)
++    }
++
++    @Test(.enabled(if: canStage))
++    func aBusySourceIsReportedNotRetried() throws {
++        let sandbox = try Sandbox()
++        defer { sandbox.tearDown([], log: log) }
++        let source = try sandbox.mountSource("att")
++        let held = open(source, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
++        #expect(held >= 0)
++        defer { close(held) }
++        let busy = Self.rpcError { try sandbox.live.unmountSource(path: source, flags: 0, log: log) }
++        #expect(busy?.code == .failedPrecondition)
++        #expect(busy?.message == "cage live volume busy (EBUSY): att")
++        #expect(isMountPoint(source))
++    }
++
++    @Test(.enabled(if: canStage))
++    func removingAContainerDropsItsViews() throws {
++        let sandbox = try Sandbox()
++        defer { sandbox.tearDown(["ctr", "keep"], log: log) }
++        _ = try sandbox.stageRoots("ctr", ["/projects"], log: log)
++        _ = try sandbox.stageRoots("keep", ["/projects"], log: log)
++        let source = try sandbox.mountSource("att")
++        try sandbox.attach(source, sandbox.viewPath("ctr", "v"), ["rw", "nosuid", "nodev"], log: log)
++        try sandbox.attach(source, sandbox.viewPath("keep", "v"), ["rw", "nosuid", "nodev"], log: log)
++
++        sandbox.live.removeRoots(id: "ctr", log: log)
++        #expect(!isMountPoint(sandbox.viewPath("ctr", "v")) && !isMountPoint(sandbox.rootPath("ctr")))
++        // The other container's view is untouched and still holds the source.
++        #expect(isMountPoint(sandbox.viewPath("keep", "v")))
++        #expect(Self.rpcError { try sandbox.live.unmountSource(path: source, flags: 0, log: log) }?.message == "cage live volume busy: 1 views remain: att")
++        sandbox.live.removeRoots(id: "keep", log: log)
++        try sandbox.live.unmountSource(path: source, flags: 0, log: log)
++    }
++}
++
++#endif
+diff --git a/Tests/VminitdCoreTests/MountVolumeSubpathsTests.swift b/Tests/VminitdCoreTests/MountVolumeSubpathsTests.swift
+index 4f41978..42de7bb 100644
+--- a/Tests/VminitdCoreTests/MountVolumeSubpathsTests.swift
++++ b/Tests/VminitdCoreTests/MountVolumeSubpathsTests.swift
+@@ -60,10 +60,9 @@ struct MountVolumeSubpathsTests {
+         return spec
+     }
+ 
++    // A mount table read can miss a mount while other tests mount concurrently; statx cannot.
+     private func isMounted(_ path: String) throws -> Bool {
+-        try String(contentsOfFile: "/proc/self/mountinfo", encoding: .utf8)
+-            .split(separator: "\n")
+-            .contains { $0.split(separator: " ").dropFirst(4).first == Substring(path) }
++        isMountPoint(path)
+     }
+ 
+     @Test(.enabled(if: canBind))
+diff --git a/vminitd/Sources/LCShim/include/syscall.h b/vminitd/Sources/LCShim/include/syscall.h
+index 22e18f3..f5610c9 100644
+--- a/vminitd/Sources/LCShim/include/syscall.h
++++ b/vminitd/Sources/LCShim/include/syscall.h
+@@ -149,10 +149,11 @@ int CZ_statfs(const char *path, CZ_Statfs *out);
+ int CZ_open_tree(int dfd, const char *path, unsigned int flags);
+ int CZ_move_mount(int from_dfd, const char *from_path, int to_dfd,
+                   const char *to_path, unsigned int flags);
+-// mount_setattr(2) setting `attr_set` on `path` relative to `dfd`. A
+-// userns_fd of -1 sets no ID mapping.
++// mount_setattr(2) on `path` relative to `dfd`, setting `attr_set` and
++// clearing `attr_clr`. A userns_fd of -1 sets no ID mapping.
+ int CZ_mount_setattr(int dfd, const char *path, unsigned int flags,
+-                     unsigned long long attr_set, int userns_fd);
++                     unsigned long long attr_set,
++                     unsigned long long attr_clr, int userns_fd);
+ 
+ // Returns a file descriptor for a new user namespace whose uid_map and
+ // gid_map are the given contents ("inside outside count" lines), or -1 with
+@@ -160,4 +161,24 @@ int CZ_mount_setattr(int dfd, const char *path, unsigned int flags,
+ // descriptor alone keeps it alive.
+ int CZ_userns_create(const char *uid_map, const char *gid_map);
+ 
++// Cage live volumes: attaching a detached tree onto a mount point named by a
++// descriptor, confined path resolution, and the mount-root test.
++#define CZ_MOVE_MOUNT_T_EMPTY_PATH 0x00000040
++#define CZ_UMOUNT_NOFOLLOW 0x00000008
++#ifndef SYS_openat2
++#define SYS_openat2 437
++#endif
++
++// openat2(2) of `path` beneath `dirfd` with RESOLVE_BENEATH,
++// RESOLVE_NO_SYMLINKS and RESOLVE_NO_MAGICLINKS always set, and
++// RESOLVE_NO_XDEV as well unless `cross_mounts` is nonzero. Returns the
++// descriptor, or -1 with errno set (ELOOP for a symlink, EXDEV for a mount
++// crossing that is refused).
++int CZ_open_beneath(int dirfd, const char *path, int flags, int cross_mounts);
++
++// Whether `fd` names the root of a mount (statx STATX_ATTR_MOUNT_ROOT,
++// Linux 5.8+): 1 if it does, 0 if not, -1 with errno set on failure,
++// including ENOSYS when the kernel does not report the attribute.
++int CZ_is_mount_root(int fd);
++
+ #endif
+diff --git a/vminitd/Sources/LCShim/syscall.c b/vminitd/Sources/LCShim/syscall.c
+index b20998c..0bbb4db 100644
+--- a/vminitd/Sources/LCShim/syscall.c
++++ b/vminitd/Sources/LCShim/syscall.c
+@@ -20,6 +20,7 @@
+ #endif
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stddef.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/prctl.h>
+@@ -96,9 +97,11 @@ struct cz_mount_attr {
+ };
+ 
+ int CZ_mount_setattr(int dfd, const char *path, unsigned int flags,
+-                     unsigned long long attr_set, int userns_fd) {
++                     unsigned long long attr_set,
++                     unsigned long long attr_clr, int userns_fd) {
+   struct cz_mount_attr attr = {0};
+   attr.attr_set = attr_set;
++  attr.attr_clr = attr_clr;
+   if (userns_fd >= 0) {
+     attr.userns_fd = (unsigned long long)userns_fd;
+   }
+@@ -171,4 +174,69 @@ int CZ_userns_create(const char *uid_map, const char *gid_map) {
+   errno = saved;
+   return nsfd;
+ }
++
++// struct open_how from <linux/openat2.h>.
++struct cz_live_open_how {
++  unsigned long long flags;
++  unsigned long long mode;
++  unsigned long long resolve;
++};
++
++#define CZ_RESOLVE_NO_XDEV 0x01
++#define CZ_RESOLVE_NO_MAGICLINKS 0x02
++#define CZ_RESOLVE_NO_SYMLINKS 0x04
++#define CZ_RESOLVE_BENEATH 0x08
++
++int CZ_open_beneath(int dirfd, const char *path, int flags, int cross_mounts) {
++  struct cz_live_open_how how = {0};
++  how.flags = (unsigned long long)(unsigned int)(flags | O_CLOEXEC);
++  how.resolve =
++      CZ_RESOLVE_BENEATH | CZ_RESOLVE_NO_SYMLINKS | CZ_RESOLVE_NO_MAGICLINKS;
++  if (!cross_mounts) {
++    how.resolve |= CZ_RESOLVE_NO_XDEV;
++  }
++  return syscall(SYS_openat2, dirfd, path, &how, sizeof(how));
++}
++
++#ifndef SYS_statx
++#error "SYS_statx is not defined for this target"
++#endif
++
++// The leading fields of struct statx from <linux/stat.h>; the kernel writes
++// the whole 256-byte structure.
++struct cz_statx {
++  unsigned int stx_mask;
++  unsigned int stx_blksize;
++  unsigned long long stx_attributes;
++  unsigned int stx_nlink;
++  unsigned int stx_uid;
++  unsigned int stx_gid;
++  unsigned short stx_mode;
++  unsigned short spare0;
++  unsigned long long stx_ino;
++  unsigned long long stx_size;
++  unsigned long long stx_blocks;
++  unsigned long long stx_attributes_mask;
++  unsigned char rest[256 - 64];
++};
++_Static_assert(sizeof(struct cz_statx) == 256, "struct statx is 256 bytes");
++_Static_assert(offsetof(struct cz_statx, stx_attributes_mask) == 0x38,
++               "stx_attributes_mask is at offset 0x38");
++
++#define CZ_STATX_ATTR_MOUNT_ROOT 0x00002000ULL
++#define CZ_AT_SYMLINK_NOFOLLOW 0x100
++
++int CZ_is_mount_root(int fd) {
++  struct cz_statx stx;
++  memset(&stx, 0, sizeof(stx));
++  if (syscall(SYS_statx, fd, "", CZ_AT_EMPTY_PATH | CZ_AT_SYMLINK_NOFOLLOW, 0,
++              &stx) != 0) {
++    return -1;
++  }
++  if ((stx.stx_attributes_mask & CZ_STATX_ATTR_MOUNT_ROOT) == 0) {
++    errno = ENOSYS;
++    return -1;
++  }
++  return (stx.stx_attributes & CZ_STATX_ATTR_MOUNT_ROOT) != 0;
++}
+ #endif
+diff --git a/vminitd/Sources/VminitdCore/CageLiveVolumes.swift b/vminitd/Sources/VminitdCore/CageLiveVolumes.swift
+new file mode 100644
+index 0000000..8ab227a
+--- /dev/null
++++ b/vminitd/Sources/VminitdCore/CageLiveVolumes.swift
+@@ -0,0 +1,798 @@
++//===----------------------------------------------------------------------===//
++// Copyright © 2026 Apple Inc. and the Containerization project authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//   https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++//===----------------------------------------------------------------------===//
++
++#if os(Linux)
++
++import Containerization
++import ContainerizationError
++import ContainerizationOCI
++import ContainerizationOS
++import Foundation
++import GRPCCore
++import LCShim
++import Logging
++import Synchronization
++import SystemPackage
++
++#if canImport(Musl)
++import Musl
++#elseif canImport(Glibc)
++import Glibc
++#endif
++
++/// Cage's live volumes: volumes attached to a running container without the container
++/// making a mount call or holding a capability.
++///
++/// A container declares, in its spec, the directories under which live volumes may
++/// appear, as `cage-live-root` mounts. For each, the agent creates a small tmpfs in the
++/// VM's root mount namespace at `<live>/<container>/<key>`, makes it shared, and hands
++/// the runtime a read-only bind of it instead. The runtime turns the container's copy
++/// into a slave before it binds anything, so the container receives mounts made on the
++/// tmpfs and cannot send any back.
++///
++/// A live view, requested over the Mount RPC as a `cage-live-view` mount (or carried in
++/// a container's spec, see `stageRoots`), is built here
++/// from a volume the host mounted at `<volumes>/<attachment>`: a detached clone with
++/// exactly the requested attributes, ID-mapped when asked, attached by descriptor onto a
++/// directory created beneath the registered root. Propagation delivers it to the
++/// container. The Umount RPC detaches views and sources strictly: a busy unmount is
++/// reported, never retried into success, and a source with views is never unmounted.
++///
++/// Each container's roots are their own tmpfs and so their own peer group: a view made
++/// for one container never reaches another.
++final class CageLiveVolumes: Sendable {
++    static let shared = CageLiveVolumes(layout: Layout())
++
++    static let rootType = "cage-live-root"
++    static let viewType = "cage-live-view"
++    /// The image verify looks for this literal in the built `vminitd`.
++    static let marker = "Cage live view"
++
++    static let maxRoots = 8
++    /// The options of the bind the runtime makes of a live root in the container.
++    static let rootBindOptions = ["rbind", "ro", "nosuid", "nodev", "noexec"]
++    static let rootTmpfsData = "mode=0755,size=64k,nr_inodes=1024"
++
++    /// Where roots and sources live in the VM's root mount namespace.
++    struct Layout: Sendable {
++        /// Live roots: `<live>/<container>/<key>`.
++        let live: String
++        /// Live volume sources: `<volumes>/<attachment>`.
++        let volumes: String
++
++        init(live: String = "/run/cage/live", volumes: String = "/run/cage/live-volumes") {
++            self.live = live
++            self.volumes = volumes
++        }
++    }
++
++    /// What a `cage-live-view` request asks of the view.
++    struct ViewOptions: Equatable, Sendable {
++        var readOnly: Bool
++        var noexec: Bool
++        /// `(storage, member)`: a file owned by `storage` on the source shows as `member`.
++        var uidMap: (storage: UInt32, member: UInt32)?
++        var gidMap: (storage: UInt32, member: UInt32)?
++
++        static func == (lhs: ViewOptions, rhs: ViewOptions) -> Bool {
++            lhs.readOnly == rhs.readOnly && lhs.noexec == rhs.noexec
++                && lhs.uidMap?.storage == rhs.uidMap?.storage && lhs.uidMap?.member == rhs.uidMap?.member
++                && lhs.gidMap?.storage == rhs.gidMap?.storage && lhs.gidMap?.member == rhs.gidMap?.member
++        }
++
++        /// The attributes the view has set; every other one of the four it has cleared.
++        var attributes: UInt64 {
++            var set = CZ_MOUNT_ATTR_NOSUID | CZ_MOUNT_ATTR_NODEV
++            if readOnly { set |= CZ_MOUNT_ATTR_RDONLY }
++            if noexec { set |= CZ_MOUNT_ATTR_NOEXEC }
++            return set
++        }
++
++        static let controlledAttributes =
++            CZ_MOUNT_ATTR_RDONLY | CZ_MOUNT_ATTR_NOSUID | CZ_MOUNT_ATTR_NODEV | CZ_MOUNT_ATTR_NOEXEC
++    }
++
++    /// A view destination, `<live>/<container>/<key>/<leaf>`.
++    struct ViewPath: Equatable, Sendable {
++        let containerID: String
++        let key: String
++        let leaf: String
++    }
++
++    private struct Root: Sendable {
++        let path: String
++        let device: UInt64
++    }
++
++    private struct View: Sendable {
++        let attachment: String
++        let containerID: String
++    }
++
++    private struct State: Sendable {
++        /// Container ID to key to root.
++        var roots: [String: [String: Root]] = [:]
++        /// View destination to the view.
++        var views: [String: View] = [:]
++    }
++
++    let layout: Layout
++    private let state = Mutex(State())
++
++    init(layout: Layout) {
++        self.layout = layout
++    }
++
++    // MARK: - Names
++
++    private static func isNameCharacter(_ byte: UInt8) -> Bool {
++        switch byte {
++        case UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "a")...UInt8(ascii: "z"),
++            UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "."), UInt8(ascii: "_"), UInt8(ascii: "-"):
++            return true
++        default:
++            return false
++        }
++    }
++
++    private static func isAlphanumeric(_ byte: UInt8) -> Bool {
++        isNameCharacter(byte) && byte != UInt8(ascii: ".") && byte != UInt8(ascii: "_") && byte != UInt8(ascii: "-")
++    }
++
++    /// A container or attachment ID: `[A-Za-z0-9._-]{1,128}`, and not `.` or `..`.
++    static func isValidID(_ id: String) -> Bool {
++        let bytes = Array(id.utf8)
++        return (1...128).contains(bytes.count) && bytes.allSatisfy(isNameCharacter) && id != "." && id != ".."
++    }
++
++    /// A root key: `r[0-9]{1,2}`.
++    static func isValidKey(_ key: String) -> Bool {
++        let bytes = Array(key.utf8)
++        return (2...3).contains(bytes.count) && bytes[0] == UInt8(ascii: "r")
++            && bytes.dropFirst().allSatisfy { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
++    }
++
++    /// A view leaf: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`.
++    static func isValidLeaf(_ leaf: String) -> Bool {
++        let bytes = Array(leaf.utf8)
++        return (1...64).contains(bytes.count) && isAlphanumeric(bytes[0]) && bytes.allSatisfy(isNameCharacter)
++    }
++
++    /// A root's destination in the container: absolute, normalised, not `/`.
++    static func isValidRootDestination(_ destination: String) -> Bool {
++        guard destination.hasPrefix("/"), destination != "/", !destination.utf8.contains(0) else {
++            return false
++        }
++        let normalised = FilePath(destination).lexicallyNormalized().string
++        let components = destination.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
++        return normalised == destination && !components.contains { $0.isEmpty || $0 == "." || $0 == ".." }
++    }
++
++    private static func isAtOrBelow(_ path: String, _ directory: String) -> Bool {
++        path == directory || path.hasPrefix(directory + "/")
++    }
++
++    private static func normalised(_ path: String) -> String {
++        FilePath(path).lexicallyNormalized().string
++    }
++
++    /// Parses a view destination, `<live>/<container>/<key>/<leaf>` exactly.
++    func parseViewPath(_ path: String) throws -> ViewPath {
++        let prefix = layout.live + "/"
++        guard path.hasPrefix(prefix) else {
++            throw Self.invalid("Cage live view: \(path) is not beneath \(layout.live)")
++        }
++        let parts = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false).map(String.init)
++        guard parts.count == 3 else {
++            throw Self.invalid("Cage live view: \(path) is not \(layout.live)/<container>/<key>/<leaf>")
++        }
++        guard Self.isValidID(parts[0]) else {
++            throw Self.invalid("Cage live view: invalid container ID in \(path)")
++        }
++        guard Self.isValidKey(parts[1]) else {
++            throw Self.invalid("Cage live view: invalid live root key in \(path)")
++        }
++        guard Self.isValidLeaf(parts[2]) else {
++            throw Self.invalid("Cage live view: invalid leaf in \(path)")
++        }
++        return ViewPath(containerID: parts[0], key: parts[1], leaf: parts[2])
++    }
++
++    /// Parses a live volume source, `<volumes>/<attachment>` exactly, and returns the attachment.
++    func parseSourcePath(_ path: String) throws -> String {
++        let prefix = layout.volumes + "/"
++        let attachment = String(path.dropFirst(prefix.count))
++        guard path.hasPrefix(prefix), Self.isValidID(attachment) else {
++            throw Self.invalid("Cage live view: source \(path) is not \(layout.volumes)/<attachment>")
++        }
++        return attachment
++    }
++
++    /// Parses the options of a `cage-live-view` request. Every option is from the
++    /// allowlist and given at most once: exactly one of `ro` and `rw`; `nosuid` and
++    /// `nodev`; optionally `noexec`; and optionally both of
++    /// `cage-uidmap=<storage>:<member>:1` and `cage-gidmap=<storage>:<member>:1`.
++    static func parseViewOptions(_ options: [String]) throws -> ViewOptions {
++        var seen = Set<String>()
++        var uidMap: (storage: UInt32, member: UInt32)?
++        var gidMap: (storage: UInt32, member: UInt32)?
++        for option in options {
++            let name = option.split(separator: "=", maxSplits: 1).first.map(String.init) ?? option
++            guard seen.insert(name).inserted else {
++                throw invalid("Cage live view: option \(name) given more than once")
++            }
++            switch name {
++            case "ro", "rw", "nosuid", "nodev", "noexec":
++                guard option == name else {
++                    throw invalid("Cage live view: option \(name) takes no value")
++                }
++            case "cage-uidmap":
++                uidMap = try parseMap(option)
++            case "cage-gidmap":
++                gidMap = try parseMap(option)
++            default:
++                throw invalid("Cage live view: unsupported option \(option)")
++            }
++        }
++        guard seen.contains("ro") != seen.contains("rw") else {
++            throw invalid("Cage live view: exactly one of ro and rw is required")
++        }
++        guard seen.contains("nosuid"), seen.contains("nodev") else {
++            throw invalid("Cage live view: nosuid and nodev are required")
++        }
++        guard (uidMap == nil) == (gidMap == nil) else {
++            throw invalid("Cage live view: cage-uidmap and cage-gidmap must be given together")
++        }
++        return ViewOptions(readOnly: seen.contains("ro"), noexec: seen.contains("noexec"), uidMap: uidMap, gidMap: gidMap)
++    }
++
++    /// Parses `<name>=<storage>:<member>:1`, each ID a canonical decimal u32.
++    private static func parseMap(_ option: String) throws -> (storage: UInt32, member: UInt32) {
++        let value = option.split(separator: "=", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
++        let fields = value.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
++        guard fields.count == 3, fields[2] == "1",
++            let storage = UInt32(fields[0]), String(storage) == fields[0],
++            let member = UInt32(fields[1]), String(member) == fields[1]
++        else {
++            throw invalid("Cage live view: invalid ID map \(option); expected <storage>:<member>:1")
++        }
++        return (storage, member)
++    }
++
++    // MARK: - Live roots (container creation)
++
++    /// Creates the live roots the `cage-live-root` mounts of `spec` declare and rewrites
++    /// each to a read-only bind of its root. A spec without one is unchanged and creates
++    /// nothing. Nothing is left behind when it throws.
++    ///
++    /// A `cage-live-view` mount in the same spec is a view carried into the container
++    /// (a rematerialized member's active views): its destination is a declared root's
++    /// destination plus one leaf, its source and options as over the Mount RPC. Each is
++    /// built into its new root here, before the runtime runs, and removed from the spec,
++    /// so the container's bind of the root carries it in. A failure removes the roots
++    /// and every view staged on them.
++    func stageRoots(id: String, spec: inout ContainerizationOCI.Spec, log: Logger) throws {
++        let declared = spec.mounts.indices.filter { spec.mounts[$0].type == Self.rootType }
++        let carried = spec.mounts.indices.filter { spec.mounts[$0].type == Self.viewType }
++        guard !declared.isEmpty else {
++            if !carried.isEmpty {
++                throw Self.invalid("Cage live view: a \(Self.viewType) mount in a spec needs a \(Self.rootType) in the same spec")
++            }
++            return
++        }
++        guard Self.isValidID(id) else {
++            throw Self.invalid("Cage live root: invalid container ID \(id)")
++        }
++        guard declared.count <= Self.maxRoots else {
++            throw Self.invalid("Cage live root: \(declared.count) live roots declared; at most \(Self.maxRoots)")
++        }
++        var keys = Set<String>()
++        var destinations = Set<String>()
++        for index in declared {
++            let mount = spec.mounts[index]
++            guard Self.isValidKey(mount.source) else {
++                throw Self.invalid("Cage live root: invalid key \(mount.source); expected r<0-99>")
++            }
++            guard keys.insert(mount.source).inserted else {
++                throw Self.invalid("Cage live root: key \(mount.source) declared more than once")
++            }
++            guard Self.isValidRootDestination(mount.destination) else {
++                throw Self.invalid("Cage live root: destination \(mount.destination) is not a normalised absolute path other than /")
++            }
++            guard destinations.insert(mount.destination).inserted else {
++                throw Self.invalid("Cage live root: destination \(mount.destination) declared more than once")
++            }
++            guard mount.options.isEmpty else {
++                throw Self.invalid("Cage live root: \(mount.destination) takes no options")
++            }
++            guard (mount.uidMappings ?? []).isEmpty, (mount.gidMappings ?? []).isEmpty else {
++                throw Self.invalid("Cage live root: \(mount.destination) takes no ID mappings")
++            }
++        }
++        let keyOfDestination = Dictionary(uniqueKeysWithValues: declared.map { (spec.mounts[$0].destination, spec.mounts[$0].source) })
++        let views = try carried.map { index in
++            try self.carriedView(spec.mounts[index], keyOfDestination: keyOfDestination)
++        }
++        guard Set(views.map(\.destination)).count == views.count else {
++            throw Self.invalid("Cage live view: a spec carries two views at the same destination")
++        }
++
++        let containerDir = layout.live + "/" + id
++        let roots: [String: Root] = try state.withLock { state in
++            guard state.roots[id] == nil else {
++                throw RPCError(code: .alreadyExists, message: "Cage live root: container \(id) already has live roots")
++            }
++            var created: [String: Root] = [:]
++            do {
++                try FileManager.default.createDirectory(
++                    atPath: layout.live, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
++                try Self.makeDirectory(containerDir)
++                for index in declared {
++                    let key = spec.mounts[index].source
++                    let path = containerDir + "/" + key
++                    try Self.makeDirectory(path)
++                    created[key] = try Self.mountRoot(at: path)
++                }
++            } catch {
++                Self.unmountRoots(created.values, containerDir: containerDir, log: log)
++                throw error
++            }
++            state.roots[id] = created
++            return created
++        }
++
++        // The carried views go into the roots before the spec changes, so a failure
++        // leaves the spec as it was.
++        do {
++            for view in views {
++                try mountView(
++                    source: view.source, destination: viewPath(id: id, key: view.key, leaf: view.leaf), options: view.options,
++                    log: log)
++            }
++        } catch {
++            removeRoots(id: id, log: log)
++            throw error
++        }
++
++        for index in declared {
++            let key = spec.mounts[index].source
++            guard let root = roots[key] else {
++                continue  // Every declared key was staged above.
++            }
++            spec.mounts[index].type = "none"
++            spec.mounts[index].source = root.path
++            spec.mounts[index].options = Self.rootBindOptions
++            log.debug(
++                "staged cage live root",
++                metadata: [
++                    "container": "\(id)",
++                    "key": "\(key)",
++                    "root": "\(root.path)",
++                    "destination": "\(spec.mounts[index].destination)",
++                ])
++        }
++
++        let carriedIndices = Set(carried)
++        spec.mounts = spec.mounts.indices.filter { !carriedIndices.contains($0) }.map { spec.mounts[$0] }
++    }
++
++    /// A view carried in a spec, validated against the spec's declared roots.
++    struct CarriedView: Equatable, Sendable {
++        /// The view's path in the container: `<root destination>/<leaf>`.
++        let destination: String
++        let key: String
++        let leaf: String
++        let source: String
++        let options: [String]
++    }
++
++    /// Validates a spec's `cage-live-view` mount: the destination is exactly a declared
++    /// root's destination plus one leaf; the source is `<volumes>/<attachment>`; the
++    /// options are from the allowlist; ID maps travel as options only.
++    func carriedView(_ mount: ContainerizationOCI.Mount, keyOfDestination: [String: String]) throws -> CarriedView {
++        let destination = mount.destination
++        guard let slash = destination.lastIndex(of: "/"), slash != destination.startIndex,
++            let key = keyOfDestination[String(destination[..<slash])]
++        else {
++            throw Self.invalid("Cage live view: spec destination \(destination) is not <declared live root>/<leaf> of this spec")
++        }
++        let leaf = String(destination[destination.index(after: slash)...])
++        guard Self.isValidLeaf(leaf) else {
++            throw Self.invalid("Cage live view: invalid leaf in spec destination \(destination)")
++        }
++        _ = try parseSourcePath(mount.source)
++        _ = try Self.parseViewOptions(mount.options)
++        guard (mount.uidMappings ?? []).isEmpty, (mount.gidMappings ?? []).isEmpty else {
++            throw Self.invalid("Cage live view: spec view \(destination) carries its ID maps as options only")
++        }
++        return CarriedView(destination: destination, key: key, leaf: leaf, source: mount.source, options: mount.options)
++    }
++
++    /// A view's path in the VM: `<live>/<container>/<key>/<leaf>`.
++    func viewPath(id: String, key: String, leaf: String) -> String {
++        layout.live + "/" + id + "/" + key + "/" + leaf
++    }
++
++    /// Lazily detaches the live roots of container `id`, which detaches every view on
++    /// them, and forgets them and their views. A container without roots is a no-op.
++    func removeRoots(id: String, log: Logger) {
++        state.withLock { state in
++            guard let roots = state.roots.removeValue(forKey: id) else {
++                return
++            }
++            state.views = state.views.filter { $0.value.containerID != id }
++            Self.unmountRoots(roots.values, containerDir: layout.live + "/" + id, log: log)
++        }
++    }
++
++    /// Creates a directory, or accepts one that is already there (and not a symlink).
++    private static func makeDirectory(_ path: String) throws {
++        if mkdir(path, 0o755) == 0 {
++            return
++        }
++        let code = errno
++        var st = stat()
++        guard code == EEXIST, lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
++            errno = code
++            throw failure("Cage live root", "create \(path)")
++        }
++    }
++
++    /// Mounts a live root's tmpfs at the empty directory `path` and makes it shared.
++    private static func mountRoot(at path: String) throws -> Root {
++        let fd = open(path, RootfsResolver.oPath | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
++        guard fd >= 0 else {
++            throw failure("Cage live root", "open \(path)")
++        }
++        let isMount = CZ_is_mount_root(fd)
++        close(fd)
++        guard isMount == 0 else {
++            if isMount < 0 { throw failure("Cage live root", "inspect \(path)") }
++            throw RPCError(code: .alreadyExists, message: "Cage live root: \(path) is already a mount")
++        }
++
++        let flags = UInt(MS_NOSUID | MS_NODEV | MS_NOEXEC)
++        guard mount("tmpfs", path, "tmpfs", flags, rootTmpfsData) == 0 else {
++            throw failure("Cage live root", "mount the tmpfs at \(path)")
++        }
++        var st = stat()
++        guard mount(nil, path, nil, UInt(MS_SHARED), nil) == 0, stat(path, &st) == 0 else {
++            let error = failure("Cage live root", "share \(path)")
++            umount2(path, Int32(MNT_DETACH) | CZ_UMOUNT_NOFOLLOW)
++            throw error
++        }
++        return Root(path: path, device: UInt64(st.st_dev))
++    }
++
++    private static func unmountRoots(_ roots: some Sequence<Root>, containerDir: String, log: Logger) {
++        for root in roots {
++            if umount2(root.path, Int32(MNT_DETACH) | CZ_UMOUNT_NOFOLLOW) != 0 {
++                let code = errno
++                log.error("cannot detach cage live root \(root.path): \(String(cString: strerror(code)))")
++            }
++            if rmdir(root.path) != 0 {
++                let code = errno
++                log.error("cannot remove cage live root \(root.path): \(String(cString: strerror(code)))")
++            }
++        }
++        if rmdir(containerDir) != 0, errno != ENOENT {
++            let code = errno
++            log.error("cannot remove cage live root directory \(containerDir): \(String(cString: strerror(code)))")
++        }
++    }
++
++    // MARK: - RPC routing
++
++    /// Refuses a Mount destination or Umount path the lexical routing below cannot
++    /// judge, for every mount, Cage's or not: a relative path resolves against the
++    /// agent's working directory and a path through `/proc` (`/proc/<pid>/root/...`)
++    /// reaches another namespace's tree, so either could land beneath the live roots
++    /// or sources while bypassing the strict handling here.
++    static func requireRoutable(_ path: String, _ what: String) throws {
++        guard path.hasPrefix("/") else {
++            throw Self.invalid("Cage live view: \(what) \(path) is not absolute")
++        }
++        if Self.isAtOrBelow(Self.normalised(path), "/proc") {
++            throw Self.invalid("Cage live view: \(what) \(path) goes through /proc")
++        }
++    }
++
++    /// Handles a Mount RPC that is Cage's: a `cage-live-view`, or one this refuses (a
++    /// `cage-live-root`, or any other mount at or beneath the live roots). Returns false
++    /// for every other mount, which the agent mounts as upstream does.
++    func handleMount(_ request: Com_Apple_Containerization_Sandbox_V3_MountRequest, log: Logger) throws -> Bool {
++        try Self.requireRoutable(request.destination, "Mount destination")
++        switch request.type {
++        case Self.viewType:
++            try mountView(source: request.source, destination: request.destination, options: request.options, log: log)
++            return true
++        case Self.rootType:
++            throw Self.invalid("Cage live root: a \(Self.rootType) mount is valid only in a container spec")
++        default:
++            if Self.isAtOrBelow(Self.normalised(request.destination), layout.live) {
++                throw Self.invalid("Cage live view: only a \(Self.viewType) mount may target \(request.destination)")
++            }
++            return false
++        }
++    }
++
++    /// Handles an Umount RPC at or beneath the live roots or the live volume sources,
++    /// strictly. Returns false for every other path, which the agent unmounts as upstream does.
++    func handleUmount(_ request: Com_Apple_Containerization_Sandbox_V3_UmountRequest, log: Logger) throws -> Bool {
++        try Self.requireRoutable(request.path, "Umount path")
++        let path = Self.normalised(request.path)
++        if Self.isAtOrBelow(path, layout.live) {
++            try unmountView(path: request.path, flags: request.flags, log: log)
++            return true
++        }
++        if Self.isAtOrBelow(path, layout.volumes) {
++            try unmountSource(path: request.path, flags: request.flags, log: log)
++            return true
++        }
++        return false
++    }
++
++    // MARK: - Views
++
++    /// Builds the view `options` describe of the source mounted at `source` and attaches
++    /// it at `destination`, beneath a registered live root.
++    func mountView(source: String, destination: String, options: [String], log: Logger) throws {
++        let attachment = try parseSourcePath(source)
++        let target = try parseViewPath(destination)
++        let view = try Self.parseViewOptions(options)
++
++        try state.withLock { state in
++            guard let root = state.roots[target.containerID]?[target.key] else {
++                throw RPCError(
++                    code: .notFound,
++                    message: "Cage live view: no live root \(target.key) is registered for container \(target.containerID)")
++            }
++            guard state.views[destination] == nil else {
++                throw RPCError(code: .alreadyExists, message: "Cage live view: \(destination) is already attached")
++            }
++
++            let sourceFd = try openSource(source, attachment: attachment)
++            defer { close(sourceFd) }
++            let rootFd = try Self.openRoot(root)
++            defer { close(rootFd) }
++
++            let mappings = view.uidMap.flatMap { uid in
++                view.gidMap.map { gid in
++                    (
++                        uid: [LinuxIDMapping(containerID: uid.storage, hostID: uid.member, size: 1)],
++                        gid: [LinuxIDMapping(containerID: gid.storage, hostID: gid.member, size: 1)],
++                        for: destination
++                    )
++                }
++            }
++            let treeFd: Int32
++            do {
++                treeFd = try MountIDMapping.makeView(
++                    of: sourceFd,
++                    source: source,
++                    mappings: mappings,
++                    set: view.attributes,
++                    clear: ViewOptions.controlledAttributes & ~view.attributes,
++                    recursive: false,
++                    context: Self.marker
++                )
++            } catch let error as ContainerizationError {
++                throw RPCError(code: .internalError, message: error.message)
++            }
++            defer { close(treeFd) }
++
++            let created = mkdirat(rootFd, target.leaf, 0o755) == 0
++            guard created || errno == EEXIST else {
++                throw Self.failure(Self.marker, "create the mount point \(destination)")
++            }
++            let removeCreated = {
++                if created { _ = unlinkat(rootFd, target.leaf, AT_REMOVEDIR) }
++            }
++            let targetFd = CZ_open_beneath(rootFd, target.leaf, RootfsResolver.oPath | O_DIRECTORY, 0)
++            guard targetFd >= 0 else {
++                let code = errno
++                removeCreated()
++                switch code {
++                case ELOOP:
++                    throw Self.invalid("Cage live view: \(destination) is a symlink")
++                case EXDEV:
++                    throw RPCError(code: .alreadyExists, message: "Cage live view: \(destination) is already a mount")
++                case ENOTDIR:
++                    throw Self.invalid("Cage live view: \(destination) is not a directory")
++                default:
++                    errno = code
++                    throw Self.failure(Self.marker, "resolve \(destination)")
++                }
++            }
++            defer { close(targetFd) }
++            switch CZ_is_mount_root(targetFd) {
++            case 0:
++                break
++            case 1:
++                removeCreated()
++                throw RPCError(code: .alreadyExists, message: "Cage live view: \(destination) is already a mount")
++            default:
++                let error = Self.failure(Self.marker, "inspect \(destination)")
++                removeCreated()
++                throw error
++            }
++
++            do {
++                try MountIDMapping.attach(treeFd, onto: targetFd, describedAs: destination, source: source, context: Self.marker)
++            } catch let error as ContainerizationError {
++                removeCreated()
++                throw RPCError(code: .internalError, message: error.message)
++            }
++            state.views[destination] = View(attachment: attachment, containerID: target.containerID)
++        }
++        log.info(
++            "attached cage live view",
++            metadata: [
++                "source": "\(source)",
++                "destination": "\(destination)",
++                "options": "\(options)",
++            ])
++    }
++
++    /// Detaches the view at `path` strictly: `flags` is 0 or `MNT_DETACH`; nothing
++    /// mounted there is success; a busy view is an error, never retried.
++    func unmountView(path: String, flags: Int32, log: Logger) throws {
++        try Self.checkUnmountFlags(flags, path: path)
++        let target = try parseViewPath(path)
++        try state.withLock { state in
++            guard let root = state.roots[target.containerID]?[target.key] else {
++                // The root went with its container, and every view on it.
++                state.views[path] = nil
++                return
++            }
++            let rootFd = try Self.openRoot(root)
++            defer { close(rootFd) }
++            _ = try Self.unmountEntry(
++                beneath: rootFd, name: target.leaf, path: path, flags: flags,
++                busy: "cage live view busy (EBUSY): \(path)")
++            state.views[path] = nil
++        }
++        log.info("detached cage live view", metadata: ["path": "\(path)", "flags": "\(flags)"])
++    }
++
++    /// Unmounts the live volume source at `path` strictly: refused while a view of it
++    /// remains; nothing mounted there is success; a busy source is an error.
++    func unmountSource(path: String, flags: Int32, log: Logger) throws {
++        try Self.checkUnmountFlags(flags, path: path)
++        let attachment = try parseSourcePath(path)
++        try state.withLock { state in
++            let remaining = state.views.values.filter { $0.attachment == attachment }.count
++            guard remaining == 0 else {
++                throw RPCError(
++                    code: .failedPrecondition,
++                    message: "cage live volume busy: \(remaining) views remain: \(attachment)")
++            }
++            let volumesFd = open(layout.volumes, RootfsResolver.oPath | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
++            guard volumesFd >= 0 else {
++                if errno == ENOENT { return }
++                throw Self.failure(Self.marker, "open \(layout.volumes)")
++            }
++            defer { close(volumesFd) }
++            _ = try Self.unmountEntry(
++                beneath: volumesFd, name: attachment, path: path, flags: flags,
++                busy: "cage live volume busy (EBUSY): \(attachment)")
++        }
++        log.info("unmounted cage live volume source", metadata: ["path": "\(path)", "flags": "\(flags)"])
++    }
++
++    private static func checkUnmountFlags(_ flags: Int32, path: String) throws {
++        guard flags == 0 || flags == Int32(MNT_DETACH) else {
++            throw invalid("Cage live view: unmount of \(path) accepts only flags 0 or MNT_DETACH, not \(flags)")
++        }
++    }
++
++    /// Unmounts the directory `name` beneath `dirFd` (at `path`) if it is a mount, then
++    /// removes it. Returns false when there was nothing there.
++    private static func unmountEntry(beneath dirFd: Int32, name: String, path: String, flags: Int32, busy: String) throws -> Bool {
++        let fd = CZ_open_beneath(dirFd, name, RootfsResolver.oPath, 1)
++        guard fd >= 0 else {
++            switch errno {
++            case ENOENT:
++                return false
++            case ELOOP:
++                throw invalid("Cage live view: \(path) is a symlink")
++            default:
++                throw failure(marker, "resolve \(path)")
++            }
++        }
++        var st = stat()
++        let isDirectory = fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
++        let mounted = CZ_is_mount_root(fd)
++        let code = errno
++        // The descriptor would itself keep the mount busy.
++        close(fd)
++        guard isDirectory else {
++            throw invalid("Cage live view: \(path) is not a directory")
++        }
++        guard mounted >= 0 else {
++            errno = code
++            throw failure(marker, "inspect \(path)")
++        }
++        if mounted == 1, umount2(path, flags | CZ_UMOUNT_NOFOLLOW) != 0 {
++            if errno == EBUSY {
++                throw RPCError(code: .failedPrecondition, message: busy)
++            }
++            throw failure(marker, "unmount \(path)")
++        }
++        guard unlinkat(dirFd, name, AT_REMOVEDIR) == 0 || errno == ENOENT else {
++            throw failure(marker, "remove the mount point \(path)")
++        }
++        return true
++    }
++
++    /// Opens the source mounted at `<volumes>/<attachment>`, which must be a mount root.
++    private func openSource(_ source: String, attachment: String) throws -> Int32 {
++        let volumesFd = open(layout.volumes, RootfsResolver.oPath | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
++        guard volumesFd >= 0 else {
++            throw Self.failure(Self.marker, "open \(layout.volumes)")
++        }
++        defer { close(volumesFd) }
++        let fd = CZ_open_beneath(volumesFd, attachment, RootfsResolver.oPath | O_DIRECTORY, 1)
++        guard fd >= 0 else {
++            switch errno {
++            case ENOENT:
++                throw RPCError(code: .failedPrecondition, message: "Cage live view: source \(source) does not exist")
++            case ELOOP:
++                throw Self.invalid("Cage live view: source \(source) is a symlink")
++            default:
++                throw Self.failure(Self.marker, "open the source \(source)")
++            }
++        }
++        switch CZ_is_mount_root(fd) {
++        case 1:
++            return fd
++        case 0:
++            close(fd)
++            throw RPCError(code: .failedPrecondition, message: "Cage live view: source \(source) is not a mount root")
++        default:
++            let error = Self.failure(Self.marker, "inspect the source \(source)")
++            close(fd)
++            throw error
++        }
++    }
++
++    /// Opens a registered root, which must still be the tmpfs it registered.
++    private static func openRoot(_ root: Root) throws -> Int32 {
++        let fd = open(root.path, RootfsResolver.oPath | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
++        guard fd >= 0 else {
++            throw failure(marker, "open the live root \(root.path)")
++        }
++        var st = stat()
++        guard fstat(fd, &st) == 0, UInt64(st.st_dev) == root.device, CZ_is_mount_root(fd) == 1 else {
++            close(fd)
++            throw RPCError(code: .internalError, message: "Cage live view: the live root \(root.path) is no longer its tmpfs")
++        }
++        return fd
++    }
++
++    // MARK: - Errors
++
++    private static func invalid(_ message: String) -> RPCError {
++        RPCError(code: .invalidArgument, message: message)
++    }
++
++    private static func failure(_ context: String, _ action: String) -> RPCError {
++        let code = errno
++        return RPCError(code: .internalError, message: "\(context): cannot \(action): \(String(cString: strerror(code)))")
++    }
++}
++
++#endif
+diff --git a/vminitd/Sources/VminitdCore/MountIDMapping.swift b/vminitd/Sources/VminitdCore/MountIDMapping.swift
+index 288ee50..7c2221a 100644
+--- a/vminitd/Sources/VminitdCore/MountIDMapping.swift
++++ b/vminitd/Sources/VminitdCore/MountIDMapping.swift
+@@ -103,39 +103,84 @@ enum MountIDMapping {
+         let sourceFd = try openSource(mount.source, subpath: subpath)
+         defer { close(sourceFd) }
+ 
+-        let usernsFd = CZ_userns_create(
+-            mapFile(mount.uidMappings ?? []),
+-            mapFile(mount.gidMappings ?? [])
++        let treeFd = try makeView(
++            of: sourceFd,
++            source: mount.source,
++            mappings: (uid: mount.uidMappings ?? [], gid: mount.gidMappings ?? [], for: mount.destination),
++            set: Self.attributes(of: options),
++            clear: 0,
++            recursive: isRecursive,
++            context: Self.stagingContext
+         )
+-        guard usernsFd >= 0 else {
+-            throw failure("create the user namespace for \(mount.destination)")
++        defer { close(treeFd) }
++
++        try createMountPoint(target, likeFd: sourceFd)
++        try attach(treeFd, at: target, source: mount.source, context: Self.stagingContext)
++
++        var staged = mount
++        staged.source = target
++        staged.options = options
++        staged.uidMappings = nil
++        staged.gidMappings = nil
++        return staged
++    }
++
++    private static let stagingContext = "ID-mapped mount staging"
++
++    /// Clones the mount `sourceFd` names as a detached tree (`open_tree`), sets the mount
++    /// attributes `set` and clears `clear` on it (`mount_setattr`), and ID-maps it through
++    /// a user namespace holding `mappings` when they are given. Without mappings the view
++    /// is a plain clone with those attributes. Only a detached tree can be ID-mapped, which
++    /// is why the view is built before it is attached. Returns the tree's descriptor; the
++    /// caller attaches it (`attach`) and closes it.
++    static func makeView(
++        of sourceFd: Int32,
++        source: String,
++        mappings: (uid: [LinuxIDMapping], gid: [LinuxIDMapping], for: String)?,
++        set: UInt64,
++        clear: UInt64,
++        recursive: Bool,
++        context: String
++    ) throws -> Int32 {
++        var usernsFd: Int32 = -1
++        if let mappings {
++            usernsFd = CZ_userns_create(mapFile(mappings.uid), mapFile(mappings.gid))
++            guard usernsFd >= 0 else {
++                throw failure("create the user namespace for \(mappings.for)", context: context)
++            }
+         }
+-        defer { close(usernsFd) }
++        defer { if usernsFd >= 0 { close(usernsFd) } }
+ 
+-        let recursion: Int32 = isRecursive ? CZ_AT_RECURSIVE : 0
++        let recursion: Int32 = recursive ? CZ_AT_RECURSIVE : 0
+         let treeFd = CZ_open_tree(
+             sourceFd, "", UInt32(CZ_OPEN_TREE_CLONE | O_CLOEXEC | CZ_AT_EMPTY_PATH | recursion))
+         guard treeFd >= 0 else {
+-            throw failure("clone \(mount.source)")
++            throw failure("clone \(source)", context: context)
+         }
+-        defer { close(treeFd) }
+ 
+-        let attributes = CZ_MOUNT_ATTR_IDMAP | Self.attributes(of: options)
+-        guard CZ_mount_setattr(treeFd, "", UInt32(CZ_AT_EMPTY_PATH | recursion), attributes, usernsFd) == 0 else {
+-            throw failure("ID-map \(mount.source)")
++        let idmap = usernsFd >= 0 ? CZ_MOUNT_ATTR_IDMAP : 0
++        guard CZ_mount_setattr(treeFd, "", UInt32(CZ_AT_EMPTY_PATH | recursion), idmap | set, clear, usernsFd) == 0 else {
++            let error = failure(usernsFd >= 0 ? "ID-map \(source)" : "set the attributes of \(source)", context: context)
++            close(treeFd)
++            throw error
+         }
++        return treeFd
++    }
+ 
+-        try createMountPoint(target, likeFd: sourceFd)
++    /// Attaches the detached tree `treeFd` at `target` (`move_mount`).
++    static func attach(_ treeFd: Int32, at target: String, source: String, context: String) throws {
+         guard CZ_move_mount(treeFd, "", AT_FDCWD, target, UInt32(CZ_MOVE_MOUNT_F_EMPTY_PATH)) == 0 else {
+-            throw failure("attach the view of \(mount.source) at \(target)")
++            throw failure("attach the view of \(source) at \(target)", context: context)
+         }
++    }
+ 
+-        var staged = mount
+-        staged.source = target
+-        staged.options = options
+-        staged.uidMappings = nil
+-        staged.gidMappings = nil
+-        return staged
++    /// Attaches the detached tree `treeFd` onto the mount point the descriptor `targetFd`
++    /// names (`move_mount` with `MOVE_MOUNT_T_EMPTY_PATH`), so no path is resolved again.
++    static func attach(_ treeFd: Int32, onto targetFd: Int32, describedAs target: String, source: String, context: String) throws {
++        let flags = UInt32(CZ_MOVE_MOUNT_F_EMPTY_PATH | CZ_MOVE_MOUNT_T_EMPTY_PATH)
++        guard CZ_move_mount(treeFd, "", targetFd, "", flags) == 0 else {
++            throw failure("attach the view of \(source) at \(target)", context: context)
++        }
+     }
+ 
+     /// Opens the mount source, or its subpath resolved beneath it as subpath staging does.
+@@ -182,10 +227,14 @@ enum MountIDMapping {
+     }
+ 
+     private static func failure(_ action: String) -> ContainerizationError {
++        failure(action, context: stagingContext)
++    }
++
++    private static func failure(_ action: String, context: String) -> ContainerizationError {
+         let code = errno
+         return ContainerizationError(
+             .internalError,
+-            message: "ID-mapped mount staging: cannot \(action): \(String(cString: strerror(code)))"
++            message: "\(context): cannot \(action): \(String(cString: strerror(code)))"
+         )
+     }
+ }
+diff --git a/vminitd/Sources/VminitdCore/MountVolumeSubpaths.swift b/vminitd/Sources/VminitdCore/MountVolumeSubpaths.swift
+index c54df69..7812637 100644
+--- a/vminitd/Sources/VminitdCore/MountVolumeSubpaths.swift
++++ b/vminitd/Sources/VminitdCore/MountVolumeSubpaths.swift
+@@ -33,17 +33,34 @@ import Glibc
+ /// never resolves a path that a container sharing the volume can change.
+ ///
+ /// Mounts with ID mappings are staged here too, as ID-mapped views (see
+-/// `MountIDMapping`), whether or not they have a subpath.
++/// `MountIDMapping`), whether or not they have a subpath, and so are Cage's
++/// declared live roots (see `CageLiveVolumes`).
+ enum MountVolumeSubpaths {
+     private static let defaultRoot = URL(fileURLWithPath: "/run/container-subpaths")
+ 
+-    /// Stages every subpath or ID-mapped mount of `spec` and rewrites those mounts.
+-    /// A spec without one is unchanged and creates nothing.
++    /// Stages every live root, subpath or ID-mapped mount of `spec` and rewrites those
++    /// mounts. A spec without one is unchanged and creates nothing.
+     /// On an error the mounts staged so far are removed.
+     static func stage(
+         id: String,
+         spec: inout ContainerizationOCI.Spec,
+         root: URL = defaultRoot,
++        live: CageLiveVolumes = .shared,
++        log: Logger
++    ) throws {
++        try live.stageRoots(id: id, spec: &spec, log: log)
++        do {
++            try stageVolumeMounts(id: id, spec: &spec, root: root, log: log)
++        } catch {
++            live.removeRoots(id: id, log: log)
++            throw error
++        }
++    }
++
++    private static func stageVolumeMounts(
++        id: String,
++        spec: inout ContainerizationOCI.Spec,
++        root: URL,
+         log: Logger
+     ) throws {
+         let needsStaging = try spec.mounts.contains(where: Self.needsStaging)
+@@ -143,14 +160,16 @@ enum MountVolumeSubpaths {
+         }
+     }
+ 
+-    /// Detaches and deletes the staging mounts of container `id`.
++    /// Detaches and deletes the staging mounts and live roots of container `id`.
+     /// It deletes only the mount points and the container's staging directory, never
+     /// recursively, so a mount that stays attached keeps its data.
+     static func remove(
+         id: String,
+         root: URL = defaultRoot,
++        live: CageLiveVolumes = .shared,
+         log: Logger
+     ) {
++        live.removeRoots(id: id, log: log)
+         let dir = root.appending(path: id).path
+         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
+             return
+diff --git a/vminitd/Sources/VminitdCore/Server+GRPC.swift b/vminitd/Sources/VminitdCore/Server+GRPC.swift
+index 7f20185..8a50414 100644
+--- a/vminitd/Sources/VminitdCore/Server+GRPC.swift
++++ b/vminitd/Sources/VminitdCore/Server+GRPC.swift
+@@ -693,6 +693,19 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
+                 "destination": "\(request.destination)",
+             ])
+ 
++        #if os(Linux)
++        // Cage's live views, and refusals of mounts into the live roots. Their errors
++        // carry their own codes and messages to the host.
++        do {
++            if try CageLiveVolumes.shared.handleMount(request, log: log) {
++                return .init()
++            }
++        } catch {
++            log.error("mount", metadata: ["error": "\(error)"])
++            throw error
++        }
++        #endif
++
+         do {
+             let mnt = ContainerizationOS.Mount(
+                 type: request.type,
+@@ -937,6 +950,17 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
+             ])
+ 
+         #if os(Linux)
++        // Cage's live views and live volume sources unmount strictly: a busy unmount
++        // is an error, never the success the retry loop below falls through to.
++        do {
++            if try CageLiveVolumes.shared.handleUmount(request, log: log) {
++                return .init()
++            }
++        } catch {
++            log.error("umount", metadata: ["error": "\(error)"])
++            throw error
++        }
++
+         // Best effort EBUSY handle.
+         for _ in 0...50 {
+             let result = _umount(request.path, request.flags)

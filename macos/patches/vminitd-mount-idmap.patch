@@ -1,0 +1,631 @@
+diff --git a/Tests/VminitdCoreTests/MountVolumeSubpathsTests.swift b/Tests/VminitdCoreTests/MountVolumeSubpathsTests.swift
+index 69aa649..4f41978 100644
+--- a/Tests/VminitdCoreTests/MountVolumeSubpathsTests.swift
++++ b/Tests/VminitdCoreTests/MountVolumeSubpathsTests.swift
+@@ -138,4 +138,191 @@ struct MountVolumeSubpathsTests {
+     }
+ }
+ 
++/// ID-mapped staging needs CAP_SYS_ADMIN and a kernel and filesystem that support
++/// ID-mapped mounts, so the tests that stage are skipped without them. The volumes
++/// are tmpfs, which supports ID-mapped mounts from Linux 6.3.
++struct MountIDMappingTests {
++    private let log = Logger(label: "MountIDMappingTests")
++    private static let storage: UInt32 = 2000
++    private static let member: UInt32 = 3000
++
++    private static func mappings(_ containerID: UInt32, _ hostID: UInt32) -> [LinuxIDMapping] {
++        [LinuxIDMapping(containerID: containerID, hostID: hostID, size: 1)]
++    }
++
++    private static func makeTmpfs() throws -> URL {
++        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
++        guard mount("tmpfs", url.path, "tmpfs", 0, nil) == 0 else {
++            try? FileManager.default.removeItem(at: url)
++            throw POSIXError(.EPERM)
++        }
++        return url
++    }
++
++    private static func removeTmpfs(_ url: URL) {
++        umount2(url.path, Int32(MNT_DETACH))
++        try? FileManager.default.removeItem(at: url)
++    }
++
++    private static let canIDMap: Bool = {
++        guard let volume = try? makeTmpfs() else { return false }
++        defer { removeTmpfs(volume) }
++        let staging = volume.appending(path: "staging")
++        var mount = ContainerizationOCI.Mount(
++            type: "none", source: volume.path, destination: "/v", options: ["bind"],
++            uidMappings: mappings(storage, member), gidMappings: mappings(storage, member))
++        guard (try? FileManager.default.createDirectory(at: volume.appending(path: "data"), withIntermediateDirectories: true)) != nil
++        else { return false }
++        mount.source = volume.appending(path: "data").path
++        guard (try? MountIDMapping.stage(mount, target: staging.path)) != nil else { return false }
++        umount2(staging.path, Int32(MNT_DETACH))
++        return true
++    }()
++
++    /// The owning uid and gid of `path`.
++    private func owner(_ path: String) throws -> [UInt32] {
++        var st = stat()
++        guard stat(path, &st) == 0 else { throw POSIXError(.ENOENT) }
++        return [st.st_uid, st.st_gid]
++    }
++
++    @Test func optionsSetAttributesAndALaterOptionWins() {
++        let none = MountIDMapping.attributes(of: [])
++        #expect(MountIDMapping.attributes(of: ["bind", "rprivate"]) == none)
++        #expect(MountIDMapping.attributes(of: ["ro"]) != none)
++        #expect(MountIDMapping.attributes(of: ["ro", "rw"]) == none)
++        #expect(MountIDMapping.attributes(of: ["rw", "ro"]) == MountIDMapping.attributes(of: ["ro"]))
++        let all = MountIDMapping.attributes(of: ["ro", "nosuid", "nodev", "noexec"])
++        #expect(MountIDMapping.attributes(of: ["ro", "nosuid", "nodev", "noexec", "rw", "suid", "dev", "exec"]) == none)
++        #expect(Set(["ro", "nosuid", "nodev", "noexec"].map { MountIDMapping.attributes(of: [$0]) }).count == 4)
++        #expect(["ro", "nosuid", "nodev", "noexec"].map { MountIDMapping.attributes(of: [$0]) }.reduce(0, |) == all)
++    }
++
++    @Test func mappingsAreWrittenAsGiven() {
++        let maps = [LinuxIDMapping(containerID: 0, hostID: 100_000, size: 65536), LinuxIDMapping(containerID: 2000, hostID: 3000, size: 1)]
++        #expect(MountIDMapping.mapFile(maps) == "0 100000 65536\n2000 3000 1\n")
++    }
++
++    @Test func aMountNeedsBothMappingsOrNeither() throws {
++        let plain = ContainerizationOCI.Mount(type: "none", source: "/v", destination: "/v", options: ["bind"])
++        #expect(try !MountIDMapping.isIDMapped(plain))
++        var empty = plain
++        (empty.uidMappings, empty.gidMappings) = ([], [])
++        #expect(try !MountIDMapping.isIDMapped(empty))
++        var uidOnly = plain
++        uidOnly.uidMappings = Self.mappings(Self.storage, Self.member)
++        #expect(throws: (any Error).self) { try MountIDMapping.isIDMapped(uidOnly) }
++        var gidOnly = plain
++        gidOnly.gidMappings = Self.mappings(Self.storage, Self.member)
++        #expect(throws: (any Error).self) { try MountIDMapping.isIDMapped(gidOnly) }
++    }
++
++    @Test(.enabled(if: canIDMap))
++    func stagesAnIDMappedReadOnlyViewAndClearsTheMappings() throws {
++        let volume = try Self.makeTmpfs()
++        let staging = try Self.makeTmpfs()
++        defer {
++            MountVolumeSubpaths.remove(id: "ctr", root: staging, log: log)
++            Self.removeTmpfs(staging)
++            Self.removeTmpfs(volume)
++        }
++        let data = volume.appending(path: "volume/a")
++        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
++        try Data("x".utf8).write(to: data.appending(path: "file"))
++        for path in [data.path, data.appending(path: "file").path] {
++            #expect(chown(path, Self.storage, Self.storage) == 0)
++        }
++        let foreign = data.appending(path: "foreign").path
++        try Data("y".utf8).write(to: URL(fileURLWithPath: foreign))
++
++        var spec = ContainerizationOCI.Spec()
++        spec.mounts = [
++            .init(type: "none", source: volume.path, destination: "/plain", options: ["bind"]),
++            .init(
++                type: "none", source: volume.path, destination: "/view",
++                options: ["bind", "ro", "nosuid", "nodev", "noexec", VolumeSubpath.toMountOption("volume/a")],
++                uidMappings: Self.mappings(Self.storage, Self.member),
++                gidMappings: Self.mappings(Self.storage, Self.member)),
++            .init(
++                type: "none", source: data.path, destination: "/rw", options: ["bind"],
++                uidMappings: Self.mappings(Self.storage, Self.member),
++                gidMappings: Self.mappings(Self.storage, Self.member)),
++        ]
++        try MountVolumeSubpaths.stage(id: "ctr", spec: &spec, root: staging, log: log)
++
++        let dir = staging.appending(path: "ctr").path
++        #expect(spec.mounts[0].source == volume.path)
++        #expect(spec.mounts[1].source == dir + "/0")
++        #expect(spec.mounts[1].options == ["bind", "ro", "nosuid", "nodev", "noexec"])
++        #expect(spec.mounts[1].uidMappings == nil && spec.mounts[1].gidMappings == nil)
++        #expect(spec.mounts[2].source == dir + "/1")
++        #expect(spec.mounts[2].uidMappings == nil && spec.mounts[2].gidMappings == nil)
++
++        // The view shows the storage owner as the member; the source keeps it.
++        #expect(try owner(dir + "/0/file") == [Self.member, Self.member])
++        #expect(try owner(data.appending(path: "file").path) == [Self.storage, Self.storage])
++        // An owner outside the mapping shows as the overflow ID.
++        #expect(try owner(dir + "/0/foreign") == [65534, 65534])
++
++        // The read-only view refuses writes; the other view accepts them, and a file it
++        // creates lands on the source as the storage owner.
++        var fs = statvfs()
++        #expect(statvfs(dir + "/0", &fs) == 0 && (fs.f_flag & UInt(ST_RDONLY)) != 0)
++        #expect(open(dir + "/0/new", O_WRONLY | O_CREAT | O_CLOEXEC, 0o644) == -1 && errno == EROFS)
++        #expect(statvfs(dir + "/1", &fs) == 0 && (fs.f_flag & UInt(ST_RDONLY)) == 0)
++        #expect(chown(dir + "/1/file", Self.member, Self.member) == 0)
++        #expect(try owner(data.appending(path: "file").path) == [Self.storage, Self.storage])
++
++        MountVolumeSubpaths.remove(id: "ctr", root: staging, log: log)
++        #expect(!FileManager.default.fileExists(atPath: dir))
++        #expect(FileManager.default.fileExists(atPath: data.appending(path: "file").path))
++    }
++
++    @Test(.enabled(if: canIDMap))
++    func aMappingTheKernelRejectsFailsTheSpecAndStagesNothing() throws {
++        let volume = try Self.makeTmpfs()
++        let staging = try Self.makeTmpfs()
++        defer {
++            MountVolumeSubpaths.remove(id: "ctr", root: staging, log: log)
++            Self.removeTmpfs(staging)
++            Self.removeTmpfs(volume)
++        }
++        try FileManager.default.createDirectory(at: volume.appending(path: "a"), withIntermediateDirectories: true)
++        var spec = ContainerizationOCI.Spec()
++        spec.mounts = [
++            .init(
++                type: "none", source: volume.path, destination: "/ok", options: ["bind"],
++                uidMappings: Self.mappings(Self.storage, Self.member), gidMappings: Self.mappings(Self.storage, Self.member)),
++            // Overlapping ranges: the kernel refuses the map, so no unmapped bind is made.
++            .init(
++                type: "none", source: volume.path, destination: "/bad", options: ["bind"],
++                uidMappings: [LinuxIDMapping(containerID: 0, hostID: 0, size: 10), LinuxIDMapping(containerID: 5, hostID: 100, size: 10)],
++                gidMappings: Self.mappings(Self.storage, Self.member)),
++        ]
++        let before = spec.mounts
++        #expect(throws: (any Error).self) {
++            try MountVolumeSubpaths.stage(id: "ctr", spec: &spec, root: staging, log: log)
++        }
++        #expect(spec.mounts.map(\.source) == before.map(\.source))
++        #expect(!FileManager.default.fileExists(atPath: staging.appending(path: "ctr").path))
++    }
++
++    @Test func aMappedMountThatIsNotABindIsRejected() throws {
++        var spec = ContainerizationOCI.Spec()
++        spec.mounts = [
++            .init(
++                type: "tmpfs", source: "tmpfs", destination: "/t", options: [],
++                uidMappings: Self.mappings(Self.storage, Self.member), gidMappings: Self.mappings(Self.storage, Self.member))
++        ]
++        let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        defer { try? FileManager.default.removeItem(at: staging) }
++        #expect(throws: (any Error).self) {
++            try MountVolumeSubpaths.stage(id: "ctr", spec: &spec, root: staging, log: log)
++        }
++        #expect(spec.mounts[0].source == "tmpfs")
++        #expect(!FileManager.default.fileExists(atPath: staging.appending(path: "ctr").path))
++    }
++}
++
+ #endif
+diff --git a/vminitd/Sources/LCShim/include/syscall.h b/vminitd/Sources/LCShim/include/syscall.h
+index 62ae79f..22e18f3 100644
+--- a/vminitd/Sources/LCShim/include/syscall.h
++++ b/vminitd/Sources/LCShim/include/syscall.h
+@@ -125,4 +125,39 @@ typedef struct {
+ 
+ int CZ_statfs(const char *path, CZ_Statfs *out);
+ 
++// ID-mapped mounts: the new mount API (Linux 5.12+), which neither glibc nor
++// musl wraps on every target. The flag values are the kernel's UAPI values.
++#ifndef SYS_open_tree
++#define SYS_open_tree 428
++#endif
++#ifndef SYS_move_mount
++#define SYS_move_mount 429
++#endif
++#ifndef SYS_mount_setattr
++#define SYS_mount_setattr 442
++#endif
++#define CZ_OPEN_TREE_CLONE 1
++#define CZ_AT_EMPTY_PATH 0x1000
++#define CZ_AT_RECURSIVE 0x8000
++#define CZ_MOVE_MOUNT_F_EMPTY_PATH 0x00000004
++#define CZ_MOUNT_ATTR_RDONLY 0x00000001ULL
++#define CZ_MOUNT_ATTR_NOSUID 0x00000002ULL
++#define CZ_MOUNT_ATTR_NODEV 0x00000004ULL
++#define CZ_MOUNT_ATTR_NOEXEC 0x00000008ULL
++#define CZ_MOUNT_ATTR_IDMAP 0x00100000ULL
++
++int CZ_open_tree(int dfd, const char *path, unsigned int flags);
++int CZ_move_mount(int from_dfd, const char *from_path, int to_dfd,
++                  const char *to_path, unsigned int flags);
++// mount_setattr(2) setting `attr_set` on `path` relative to `dfd`. A
++// userns_fd of -1 sets no ID mapping.
++int CZ_mount_setattr(int dfd, const char *path, unsigned int flags,
++                     unsigned long long attr_set, int userns_fd);
++
++// Returns a file descriptor for a new user namespace whose uid_map and
++// gid_map are the given contents ("inside outside count" lines), or -1 with
++// errno set. The namespace holds no process once this returns; the
++// descriptor alone keeps it alive.
++int CZ_userns_create(const char *uid_map, const char *gid_map);
++
+ #endif
+diff --git a/vminitd/Sources/LCShim/syscall.c b/vminitd/Sources/LCShim/syscall.c
+index e7a4870..b20998c 100644
+--- a/vminitd/Sources/LCShim/syscall.c
++++ b/vminitd/Sources/LCShim/syscall.c
+@@ -15,9 +15,17 @@
+  */
+ 
+ #ifdef __linux__
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE  // pipe2(2)
++#endif
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <string.h>
+ #include <sys/prctl.h>
+ #include <sys/resource.h>
+ #include <sys/syscall.h>
++#include <sys/wait.h>
+ #include <unistd.h>
+ 
+ #include "syscall.h"
+@@ -69,4 +77,98 @@ int CZ_statfs(const char *path, CZ_Statfs *out) {
+   out->f_flags = (unsigned long long)s.f_flags;
+   return 0;
+ }
++
++int CZ_open_tree(int dfd, const char *path, unsigned int flags) {
++  return syscall(SYS_open_tree, dfd, path, flags);
++}
++
++int CZ_move_mount(int from_dfd, const char *from_path, int to_dfd,
++                  const char *to_path, unsigned int flags) {
++  return syscall(SYS_move_mount, from_dfd, from_path, to_dfd, to_path, flags);
++}
++
++// struct mount_attr from <linux/mount.h>, version 0.
++struct cz_mount_attr {
++  unsigned long long attr_set;
++  unsigned long long attr_clr;
++  unsigned long long propagation;
++  unsigned long long userns_fd;
++};
++
++int CZ_mount_setattr(int dfd, const char *path, unsigned int flags,
++                     unsigned long long attr_set, int userns_fd) {
++  struct cz_mount_attr attr = {0};
++  attr.attr_set = attr_set;
++  if (userns_fd >= 0) {
++    attr.userns_fd = (unsigned long long)userns_fd;
++  }
++  return syscall(SYS_mount_setattr, dfd, path, flags, &attr, sizeof(attr));
++}
++
++static int cz_write_proc_map(long pid, const char *name, const char *map) {
++  char path[64];
++  snprintf(path, sizeof(path), "/proc/%ld/%s", pid, name);
++  int fd = open(path, O_WRONLY | O_CLOEXEC);
++  if (fd < 0) {
++    return -1;
++  }
++  // The kernel accepts a map only as one write.
++  size_t len = strlen(map);
++  ssize_t written = write(fd, map, len);
++  int saved = errno;
++  close(fd);
++  if (written != (ssize_t)len) {
++    errno = written < 0 ? saved : EIO;
++    return -1;
++  }
++  return 0;
++}
++
++#ifndef __WALL
++#define __WALL 0x40000000
++#endif
++
++int CZ_userns_create(const char *uid_map, const char *gid_map) {
++  int pipefd[2];
++  if (pipe2(pipefd, O_CLOEXEC) != 0) {
++    return -1;
++  }
++
++  // A copy-on-write child (no CLONE_VM) in a new user namespace, the only way
++  // to get a namespace whose maps the caller writes: a multithreaded process
++  // cannot unshare(CLONE_NEWUSER). The zero exit signal makes it a clone
++  // child, which a wait(-1) reaper elsewhere in the process does not collect;
++  // it is reaped here with __WALL. It makes raw system calls only.
++  long pid = syscall(SYS_clone, (unsigned long)CLONE_NEWUSER, 0, 0, 0, 0);
++  if (pid == 0) {
++    char byte;
++    syscall(SYS_close, pipefd[1]);
++    while (syscall(SYS_read, pipefd[0], &byte, 1) < 0 && errno == EINTR) {
++    }
++    syscall(SYS_exit, 0);
++  }
++  int saved = errno;
++  close(pipefd[0]);
++  if (pid < 0) {
++    close(pipefd[1]);
++    errno = saved;
++    return -1;
++  }
++
++  int nsfd = -1;
++  if (cz_write_proc_map(pid, "uid_map", uid_map) == 0 &&
++      cz_write_proc_map(pid, "gid_map", gid_map) == 0) {
++    char path[64];
++    snprintf(path, sizeof(path), "/proc/%ld/ns/user", pid);
++    nsfd = open(path, O_RDONLY | O_CLOEXEC);
++  }
++  saved = errno;
++
++  // Closing the write end releases the child.
++  close(pipefd[1]);
++  while (waitpid((pid_t)pid, NULL, __WALL) < 0 && errno == EINTR) {
++  }
++  errno = saved;
++  return nsfd;
++}
+ #endif
+diff --git a/vminitd/Sources/VminitdCore/MountIDMapping.swift b/vminitd/Sources/VminitdCore/MountIDMapping.swift
+new file mode 100644
+index 0000000..288ee50
+--- /dev/null
++++ b/vminitd/Sources/VminitdCore/MountIDMapping.swift
+@@ -0,0 +1,193 @@
++//===----------------------------------------------------------------------===//
++// Copyright © 2026 Apple Inc. and the Containerization project authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//   https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++//===----------------------------------------------------------------------===//
++
++#if os(Linux)
++
++import ContainerizationError
++import ContainerizationOCI
++import ContainerizationOS
++import Foundation
++import LCShim
++
++#if canImport(Musl)
++import Musl
++#elseif canImport(Glibc)
++import Glibc
++#endif
++
++/// Honours the OCI `uidMappings` and `gidMappings` of a bind mount, which vmexec
++/// does not implement, by staging an ID-mapped view of the source.
++///
++/// The view is a detached clone of the source (`open_tree`), ID-mapped through a
++/// user namespace holding the mount's mappings, given the mount's `ro`, `nosuid`,
++/// `nodev` and `noexec` options as mount attributes (`mount_setattr`), and attached
++/// at the staging path (`move_mount`). The runtime then binds an ordinary path, so
++/// the mount it hands the container carries no mappings. A bind of an ID-mapped
++/// mount stays ID-mapped, and the attributes hold on every bind of the view.
++///
++/// Each mapping is written as given to the user namespace's map, as runc does: a
++/// file owned on the source by `containerID + n` is shown as `hostID + n`, and a
++/// file outside every mapping is shown as the overflow ID.
++enum MountIDMapping {
++    /// Whether `mount` carries ID mappings. A mount with only one of the two is rejected
++    /// rather than half-mapped.
++    static func isIDMapped(_ mount: ContainerizationOCI.Mount) throws -> Bool {
++        let uid = !(mount.uidMappings ?? []).isEmpty
++        let gid = !(mount.gidMappings ?? []).isEmpty
++        guard uid == gid else {
++            throw ContainerizationError(
++                .invalidArgument,
++                message: "ID-mapped mount staging: mount at \(mount.destination) needs both uidMappings and gidMappings"
++            )
++        }
++        return uid
++    }
++
++    /// The mount attributes `options` request, read in order so a later option wins
++    /// as it does for mount(8).
++    static func attributes(of options: [String]) -> UInt64 {
++        let behaviour: [String: (sets: Bool, attribute: UInt64)] = [
++            "ro": (true, CZ_MOUNT_ATTR_RDONLY),
++            "rw": (false, CZ_MOUNT_ATTR_RDONLY),
++            "nosuid": (true, CZ_MOUNT_ATTR_NOSUID),
++            "suid": (false, CZ_MOUNT_ATTR_NOSUID),
++            "nodev": (true, CZ_MOUNT_ATTR_NODEV),
++            "dev": (false, CZ_MOUNT_ATTR_NODEV),
++            "noexec": (true, CZ_MOUNT_ATTR_NOEXEC),
++            "exec": (false, CZ_MOUNT_ATTR_NOEXEC),
++        ]
++        var attributes: UInt64 = 0
++        for option in options {
++            guard let entry = behaviour[option] else { continue }
++            attributes = entry.sets ? attributes | entry.attribute : attributes & ~entry.attribute
++        }
++        return attributes
++    }
++
++    /// The contents of a `uid_map` or `gid_map` for `mappings`.
++    static func mapFile(_ mappings: [LinuxIDMapping]) -> String {
++        mappings.map { "\($0.containerID) \($0.hostID) \($0.size)\n" }.joined()
++    }
++
++    /// Stages an ID-mapped view of `mount` (of its subpath, when it has one) at
++    /// `target` and returns `mount` sourced from the view, without mappings.
++    static func stage(_ mount: ContainerizationOCI.Mount, target: String) throws -> ContainerizationOCI.Mount {
++        let isBind = mount.options.contains("bind")
++        let isRecursive = mount.options.contains("rbind")
++        guard isBind || isRecursive else {
++            throw ContainerizationError(
++                .invalidArgument,
++                message: "ID-mapped mount staging: mount at \(mount.destination) is not a bind mount"
++            )
++        }
++
++        var options = mount.options
++        var subpath: String?
++        if try VolumeSubpath.isSubpathMount(options: mount.options) {
++            (subpath, options) = try VolumeSubpath.extract(from: mount.options)
++        }
++
++        let sourceFd = try openSource(mount.source, subpath: subpath)
++        defer { close(sourceFd) }
++
++        let usernsFd = CZ_userns_create(
++            mapFile(mount.uidMappings ?? []),
++            mapFile(mount.gidMappings ?? [])
++        )
++        guard usernsFd >= 0 else {
++            throw failure("create the user namespace for \(mount.destination)")
++        }
++        defer { close(usernsFd) }
++
++        let recursion: Int32 = isRecursive ? CZ_AT_RECURSIVE : 0
++        let treeFd = CZ_open_tree(
++            sourceFd, "", UInt32(CZ_OPEN_TREE_CLONE | O_CLOEXEC | CZ_AT_EMPTY_PATH | recursion))
++        guard treeFd >= 0 else {
++            throw failure("clone \(mount.source)")
++        }
++        defer { close(treeFd) }
++
++        let attributes = CZ_MOUNT_ATTR_IDMAP | Self.attributes(of: options)
++        guard CZ_mount_setattr(treeFd, "", UInt32(CZ_AT_EMPTY_PATH | recursion), attributes, usernsFd) == 0 else {
++            throw failure("ID-map \(mount.source)")
++        }
++
++        try createMountPoint(target, likeFd: sourceFd)
++        guard CZ_move_mount(treeFd, "", AT_FDCWD, target, UInt32(CZ_MOVE_MOUNT_F_EMPTY_PATH)) == 0 else {
++            throw failure("attach the view of \(mount.source) at \(target)")
++        }
++
++        var staged = mount
++        staged.source = target
++        staged.options = options
++        staged.uidMappings = nil
++        staged.gidMappings = nil
++        return staged
++    }
++
++    /// Opens the mount source, or its subpath resolved beneath it as subpath staging does.
++    private static func openSource(_ source: String, subpath: String?) throws -> Int32 {
++        guard let subpath else {
++            let fd = open(source, RootfsResolver.oPath | O_NOFOLLOW | O_CLOEXEC)
++            guard fd >= 0 else {
++                throw failure("open the mount source \(source)")
++            }
++            return fd
++        }
++        let rootFd = open(source, RootfsResolver.oPath | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
++        guard rootFd >= 0 else {
++            throw failure("open the mount source \(source)")
++        }
++        defer { close(rootFd) }
++        do {
++            return try VolumeSubpath.open(beneath: rootFd, subpath: subpath)
++        } catch {
++            throw ContainerizationError(
++                .invalidArgument,
++                message: "ID-mapped mount staging: mount source \(source): \(error)"
++            )
++        }
++    }
++
++    /// Creates an empty directory or file at `path`, matching what `fd` names.
++    private static func createMountPoint(_ path: String, likeFd fd: Int32) throws {
++        var st = stat()
++        guard fstat(fd, &st) == 0 else {
++            throw failure("stat the mount source")
++        }
++        if (st.st_mode & S_IFMT) == S_IFDIR {
++            guard mkdir(path, 0o755) == 0 else {
++                throw failure("create the mount point \(path)")
++            }
++            return
++        }
++        let created = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
++        guard created >= 0 else {
++            throw failure("create the mount point \(path)")
++        }
++        close(created)
++    }
++
++    private static func failure(_ action: String) -> ContainerizationError {
++        let code = errno
++        return ContainerizationError(
++            .internalError,
++            message: "ID-mapped mount staging: cannot \(action): \(String(cString: strerror(code)))"
++        )
++    }
++}
++
++#endif
+diff --git a/vminitd/Sources/VminitdCore/MountVolumeSubpaths.swift b/vminitd/Sources/VminitdCore/MountVolumeSubpaths.swift
+index 7022939..c54df69 100644
+--- a/vminitd/Sources/VminitdCore/MountVolumeSubpaths.swift
++++ b/vminitd/Sources/VminitdCore/MountVolumeSubpaths.swift
+@@ -31,11 +31,14 @@ import Glibc
+ /// Stages the subpath mounts of a spec for runc. Each subpath is resolved
+ /// inside its volume and bound by descriptor to an agent-owned path, so runc
+ /// never resolves a path that a container sharing the volume can change.
++///
++/// Mounts with ID mappings are staged here too, as ID-mapped views (see
++/// `MountIDMapping`), whether or not they have a subpath.
+ enum MountVolumeSubpaths {
+     private static let defaultRoot = URL(fileURLWithPath: "/run/container-subpaths")
+ 
+-    /// Stages every subpath mount of `spec` and rewrites those mounts.
+-    /// A spec without a subpath mount is unchanged and creates nothing.
++    /// Stages every subpath or ID-mapped mount of `spec` and rewrites those mounts.
++    /// A spec without one is unchanged and creates nothing.
+     /// On an error the mounts staged so far are removed.
+     static func stage(
+         id: String,
+@@ -43,10 +46,8 @@ enum MountVolumeSubpaths {
+         root: URL = defaultRoot,
+         log: Logger
+     ) throws {
+-        let hasSubpath = try spec.mounts.contains {
+-            try VolumeSubpath.isSubpathMount(options: $0.options)
+-        }
+-        guard hasSubpath else {
++        let needsStaging = try spec.mounts.contains(where: Self.needsStaging)
++        guard needsStaging else {
+             return
+         }
+ 
+@@ -57,7 +58,7 @@ enum MountVolumeSubpaths {
+ 
+             var staged = 0
+             spec.mounts = try spec.mounts.map { mount in
+-                guard try VolumeSubpath.isSubpathMount(options: mount.options) else {
++                guard try Self.needsStaging(mount) else {
+                     return mount
+                 }
+ 
+@@ -70,8 +71,26 @@ enum MountVolumeSubpaths {
+         }
+     }
+ 
+-    /// Binds the subpath of `mount` at `target` and returns `mount` sourced from it.
++    private static func needsStaging(_ mount: ContainerizationOCI.Mount) throws -> Bool {
++        let hasSubpath = try VolumeSubpath.isSubpathMount(options: mount.options)
++        return try MountIDMapping.isIDMapped(mount) || hasSubpath
++    }
++
++    /// Binds the subpath of `mount` at `target`, or an ID-mapped view of it when it has
++    /// ID mappings, and returns `mount` sourced from it.
+     private static func stageMount(_ mount: ContainerizationOCI.Mount, target: String, log: Logger) throws -> ContainerizationOCI.Mount {
++        if try MountIDMapping.isIDMapped(mount) {
++            let staged = try MountIDMapping.stage(mount, target: target)
++            log.debug(
++                "staged ID-mapped mount",
++                metadata: [
++                    "source": "\(mount.source)",
++                    "staging": "\(target)",
++                    "destination": "\(mount.destination)",
++                ])
++            return staged
++        }
++
+         let (subpath, options) = try VolumeSubpath.extract(from: mount.options)
+         try bindSubpath(source: mount.source, subpath: subpath, target: target)
+         log.debug(

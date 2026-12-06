@@ -381,7 +381,7 @@ def test_the_payload_refuses_link_evidence_of_another_initfs(tmp_path: Path) -> 
     )
     payload = sources_fixture.macos_payload(tmp_path / "payload", pins, record)
     (payload / _macos.BUILD_RECORD).write_text(
-        json.dumps({"containerization": _macos.source(pins)}), encoding="utf-8"
+        json.dumps(_macos.build_record(pins)), encoding="utf-8"
     )
     assert _macos.payload_problems(payload, pins=pins) == []
     (payload / _macos.INITFS_FILE).write_bytes(sources_fixture.initfs_bytes() + b"\0")

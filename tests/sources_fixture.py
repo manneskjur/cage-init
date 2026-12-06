@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import _macos
+import _macos_patches
 import _sources
 from lcow_initrd_payload import current_pins, make_payload
 
@@ -248,9 +249,15 @@ def sdk_link_evidence(
     }
 
 
-def initfs_bytes() -> bytes:
+def initfs_bytes(*, markers: bool = True) -> bytes:
+    """An ext4-shaped initfs; with *markers*, holding every patch's binary marker."""
     initfs = bytearray(_macos.MINIMUM_INITFS_SIZE)
     initfs[_macos.EXT4_MAGIC_OFFSET : _macos.EXT4_MAGIC_OFFSET + 2] = _macos.EXT4_MAGIC
+    if markers:
+        offset = 4096
+        for marker in _macos_patches.PATCH_MARKERS.values():
+            initfs[offset : offset + len(marker)] = marker
+            offset += 4096
     return bytes(initfs)
 
 
@@ -329,7 +336,7 @@ def macos_payload(root: Path, pins: dict, components: dict) -> Path:
     root.mkdir(parents=True)
     (root / _macos.INITFS_FILE).write_bytes(initfs_bytes())
     (root / _macos.BUILD_RECORD).write_text(
-        json.dumps({"containerization": _macos.source(pins)}), encoding="utf-8"
+        json.dumps(_macos.build_record(pins)), encoding="utf-8"
     )
     (root / _macos.COMPONENTS_RECORD).write_text(json.dumps(components), encoding="utf-8")
     return root

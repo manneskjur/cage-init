@@ -1,0 +1,34 @@
+diff --git a/vminitd/Sources/vminitd/Application.swift b/vminitd/Sources/vminitd/Application.swift
+--- a/vminitd/Sources/vminitd/Application.swift
++++ b/vminitd/Sources/vminitd/Application.swift
+@@ -21,7 +21,6 @@ import Foundation
+ import Logging
+ import VminitdCore
+ 
+-@main
+ struct Application: AsyncParsableCommand {
+     static let configuration = CommandConfiguration(
+         commandName: "vminitd",
+@@ -35,7 +34,7 @@ struct Application: AsyncParsableCommand {
+         defaultSubcommand: AgentCommand.self
+     )
+ 
+-    static func main() async throws {
++    static func run() async throws {
+         setVersionMetadata(Self.versionMetadata())
+ 
+         // Busybox-style: if invoked as .cz-init, run init mode directly.
+@@ -116,3 +115,13 @@ struct Application: AsyncParsableCommand {
+         return false
+     }
+ }
++
++/// The entry point is a separate type: Swift 6.4 resolves `@main` on an
++/// `AsyncParsableCommand` to ArgumentParser's own `main()` instead of the
++/// type's `static func main() async throws`, which would skip `run()`.
++@main
++enum Entrypoint {
++    static func main() async throws {
++        try await Application.run()
++    }
++}

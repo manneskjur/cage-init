@@ -6,10 +6,11 @@
 """Build, verify and release Cage's guest init filesystems for every platform.
 
 Every platform is named explicitly: `macos` (the ContainerKit arm64 vminit
-filesystem) and `windows` (the LCOW amd64 hcsshim initrd) are separate command
-groups, and a release always carries both. The Windows initrd is built on Linux
-by its recipe, `windows/build-lcow-initrd.py --output DIR`; `windows verify` and
-`package-release` take that directory however it was produced.
+filesystem, with Cage's vminitd patches) and `windows` (the LCOW amd64 hcsshim
+initrd) are separate command groups, and a release always carries both. The
+Windows initrd is built on Linux by its recipe, `windows/build-lcow-initrd.py
+--output DIR`; `windows verify` and `package-release` take that directory
+however it was produced.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import _macos
+import _macos_patches
 import _sources
 import _windows
 from _common import LOCAL_ROOT, UNIT_ROOT, file_record, file_sha256, repo_path
@@ -117,6 +119,7 @@ def compile_scripts() -> None:
 
 def lint(_: argparse.Namespace) -> int:
     _macos.load_pins()
+    _macos_patches.require_patches()
     _windows._recipe_module("build-lcow-initrd")._pins()
     compile_scripts()
     print("cage-init lint passed")

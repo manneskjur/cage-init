@@ -2,7 +2,8 @@
 
 Cage boots its ContainerKit VMs with this ext4 filesystem as `/`: Apple
 Containerization's `vminitd` and `vmexec`, built from the `apple/containerization`
-revision pinned in `macos/containerization.toml` by upstream's own `make
+revision pinned in `macos/containerization.toml`, with Cage's vminitd patches
+(`macos/patches/`, see `_macos_patches`) applied, by upstream's own `make
 linux-build`, which runs the Swift static Linux SDK build in Apple's `container`.
 """
 
@@ -21,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import _macos_patches
 from _common import (
     LOCAL_ROOT,
     UNIT_ROOT,
@@ -89,6 +91,11 @@ def load_pins() -> dict[str, Any]:
 
 def source(pins: dict[str, Any]) -> dict[str, str]:
     return {"url": pins["url"], "revision": pins["revision"]}
+
+
+def build_record(pins: dict[str, Any]) -> dict[str, Any]:
+    """What `build.json` records: the pinned source and the patches applied to it, in order."""
+    return {"containerization": source(pins), "patches": _macos_patches.patch_records()}
 
 
 def _git_url(url: str) -> str:
@@ -576,6 +583,10 @@ def payload_problems(payload: Path, *, pins: dict[str, Any]) -> list[str]:
         return [f"payload is unreadable: {exc}"]
     if not isinstance(record, dict) or record.get("containerization") != source(pins):
         errors.append(f"it was built from another source than {repo_path(PINS_PATH)}")
+    elif record.get("patches") != _macos_patches.patch_records():
+        errors.append(
+            f"it was built with other vminitd patches than {repo_path(_macos_patches.PATCHES_DIR)}"
+        )
     errors.extend(components_problems(attribution, pins))
     evidence = attribution.get("link_evidence") if isinstance(attribution, dict) else None
     if isinstance(evidence, dict) and evidence.get("initfs_sha256") != file_sha256(
@@ -586,6 +597,11 @@ def payload_problems(payload: Path, *, pins: dict[str, Any]) -> list[str]:
         errors.append(f"{INITFS_FILE} is not an ext4 filesystem")
     if (payload / INITFS_FILE).stat().st_size < MINIMUM_INITFS_SIZE:
         errors.append(f"{INITFS_FILE} is implausibly small")
+    errors.extend(
+        _macos_patches.marker_problems(
+            _macos_patches.markers_in_file(payload / INITFS_FILE), INITFS_FILE
+        )
+    )
     return errors
 
 
@@ -655,8 +671,10 @@ def create(args: argparse.Namespace) -> int:
     pins = load_pins()
     work_dir = ensure_under_local(args.work_dir)
     artifact_dir = ensure_under_local(args.artifact_dir)
+    _macos_patches.require_patches()
     ensure_container_system_available()
     checkout = prepare_checkout(work_dir, pins)
+    _macos_patches.apply_patches(checkout)
     sdk = swift_static_sdk(checkout)
     bundle = sdk_bundle_name(sdk)
     # Upstream's own recipe: its Linux dev image, then `make init` inside it
@@ -713,13 +731,19 @@ def stage_payload(
     script = readback_script(sdk_installation=installation, linked=linked, scratch=in_container)
     dev_container(checkout, image, ["sh", "-c", script])
     evidence = link_evidence(scratch, bundle=bundle, initfs=built)
+    # The patched agent, read back out of the filesystem the build wrote.
+    vminitd = scratch / "initfs" / INITFS_EXECUTABLES["vminitd"].lstrip("/")
+    if errors := _macos_patches.marker_problems(
+        _macos_patches.markers_in_file(vminitd), INITFS_EXECUTABLES["vminitd"]
+    ):
+        raise SystemExit("built macOS initfs is not usable: " + "; ".join(errors))
     staged = work_dir / "initfs.staged"
     if staged.exists():
         shutil.rmtree(staged)
     staged.mkdir(parents=True)
     shutil.copyfile(built, staged / INITFS_FILE)
     (staged / BUILD_RECORD).write_text(
-        json.dumps({"containerization": source(pins)}, indent=2, sort_keys=True) + "\n",
+        json.dumps(build_record(pins), indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     (staged / COMPONENTS_RECORD).write_text(
@@ -733,6 +757,53 @@ def stage_payload(
     artifact_dir.parent.mkdir(parents=True, exist_ok=True)
     staged.replace(artifact_dir)
     print(f"Wrote the macOS initfs to {repo_path(artifact_dir)}")
+
+
+def prepare(args: argparse.Namespace) -> int:
+    """A patched checkout of the pinned revision, for editing or testing the patches."""
+    pins = load_pins()
+    checkout = prepare_checkout(ensure_under_local(args.work_dir), pins)
+    _macos_patches.apply_patches(checkout)
+    print(f"Prepared {repo_path(checkout)} at {pins['revision']} with the vminitd patches")
+    return 0
+
+
+def test_patch(args: argparse.Namespace) -> int:
+    """Run the patches' Swift tests as root in a privileged Linux container.
+
+    They stage real mounts, which needs root and a Linux kernel. The checkout
+    is prepared afresh (pinned revision, patches applied), so a stale or
+    hand-edited tree is never what passes. The container is upstream's base
+    image of its own `.swift-version`, the toolchain `macos create` builds with.
+    """
+    pins = load_pins()
+    checkout = prepare_checkout(ensure_under_local(args.work_dir), pins)
+    _macos_patches.apply_patches(checkout)
+    if shutil.which("docker") is None:
+        raise SystemExit("`macos test-patch` needs Docker with privileged Linux containers")
+    swift_version = (checkout / ".swift-version").read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+)*", swift_version):
+        raise SystemExit(f"upstream .swift-version {swift_version!r} is not a Swift version")
+    run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--privileged",
+            "-v",
+            f"{checkout}:{CONTAINER_WORKSPACE}",
+            "-v",
+            "cage-init-vminitd-swift-build:/build",
+            "-w",
+            str(CONTAINER_WORKSPACE),
+            f"docker.io/library/swift:{swift_version}-noble",
+            "bash",
+            "-c",
+            _macos_patches.test_script(),
+        ],
+        cwd=checkout,
+    )
+    return 0
 
 
 def verify(args: argparse.Namespace) -> int:
@@ -798,9 +869,21 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     """Add the `macos` command group."""
     group = subparsers.add_parser("macos", help="macOS ContainerKit arm64 guest initfs")
     commands = group.add_subparsers(dest="macos_command", required=True)
-    create_command = commands.add_parser("create", help="build the pinned vminit initfs")
+    create_command = commands.add_parser("create", help="build the pinned, patched vminit initfs")
     add_paths(create_command)
     create_command.set_defaults(handler=create)
     verify_command = commands.add_parser("verify", help="verify the built initfs")
     add_paths(verify_command)
     verify_command.set_defaults(handler=verify)
+    for name, handler, description in (
+        ("prepare", prepare, "a patched checkout of the pinned revision"),
+        ("test-patch", test_patch, "run the vminitd patches' tests in a privileged container"),
+    ):
+        command = commands.add_parser(name, help=description)
+        command.add_argument(
+            "--work-dir",
+            type=Path,
+            default=DEFAULT_WORK_DIR,
+            help=f"managed checkout directory, default: {repo_path(DEFAULT_WORK_DIR)}",
+        )
+        command.set_defaults(handler=handler)
