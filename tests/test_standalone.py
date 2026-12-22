@@ -58,13 +58,6 @@ def test_the_test_suite_passes_in_a_copy_of_the_unit_alone(tmp_path: Path) -> No
             ".local", "__pycache__", ".pytest_cache", "dist", "CHANGELOG.md"
         ),
     )
-    # A standalone checkout is a Git clone: releases are packaged from what it tracks.
-    for argv in (
-        ["init", "-q"],
-        ["add", "-A"],
-        ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "copy"],
-    ):
-        subprocess.run(["git", *argv], cwd=copy, check=True, capture_output=True)
     result = subprocess.run(
         [
             sys.executable,
@@ -84,6 +77,10 @@ def test_the_test_suite_passes_in_a_copy_of_the_unit_alone(tmp_path: Path) -> No
         # which pytest refuses even when overridden on the command line.
         env={
             **{key: value for key, value in os.environ.items() if key != "PYTEST_ADDOPTS"},
+            # The Bazel interpreter gets pytest from its runfiles.
+            "PYTHONPATH": os.pathsep.join(
+                str(Path(p).absolute()) for p in sys.path if "site-packages" in Path(p).parts
+            ),
             "PYTHONDONTWRITEBYTECODE": "1",
         },
         capture_output=True,

@@ -7,7 +7,12 @@ import json
 import tarfile
 from pathlib import Path
 
+import _common
+import _macos
+import _macos_patches
 import _sources
+import _windows
+import cage_init
 import pytest
 import sources_fixture
 from sources_fixture import RUNC, World, serve_sdk, world
@@ -33,9 +38,32 @@ def _names(archive: Path) -> list[str]:
 
 def test_every_component_contributes_its_sources_and_notices(tmp_path: Path) -> None:
     built = world(tmp_path)
-    names = _names(_package(built, tmp_path))
+    destination = _package(built, tmp_path)
+    with tarfile.open(destination) as archive:
+        names = archive.getnames()
+        root = _common.UNIT_ROOT
+        recipe = {
+            root / "LICENSE",
+            _macos.PINS_PATH,
+            _macos.LINK_WRAPPER,
+            *_macos_patches.patch_paths(),
+            _windows.PINS_PATH,
+            _windows.RECIPE_DIR / "_lcow_initrd.py",
+            _windows.RECIPE_DIR / "build-lcow-initrd.py",
+            _windows.RECIPE_DIR / "verify-lcow-initrd.py",
+        }
+        for module in (_common, _macos, _macos_patches, _sources, _windows, cage_init):
+            recipe.add(Path(module.__file__).resolve())
+        expected = {f"build/{path.relative_to(root).as_posix()}": path for path in recipe}
+        members = [m for m in archive if m.name.startswith("build/")]
+        assert sorted(m.name for m in members) == sorted(expected)
+        for member in members:
+            assert member.isfile()
+            payload = archive.extractfile(member)
+            assert payload is not None
+            assert payload.read() == expected[member.name].read_bytes()
     commit = built.commit[:12]
-    for expected in (
+    for name in (
         "NOTICES.md",
         "components/macos.json",
         "components/windows.json",
@@ -59,7 +87,7 @@ def test_every_component_contributes_its_sources_and_notices(tmp_path: Path) -> 
         "build/macos/containerization.toml",
         "build/LICENSE",
     ):
-        assert expected in names
+        assert name in names
     assert not any("__pycache__" in name for name in names)
 
 

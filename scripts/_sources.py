@@ -39,15 +39,31 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from _common import LOCAL_ROOT, UNIT_ROOT, tracked_files
+from _common import LOCAL_ROOT, UNIT_ROOT
 
 ASSET = "source-and-notices.tar"
 #: Every archive member carries this modification time (the recipe's ARCHIVE_EPOCH).
 ARCHIVE_EPOCH = 315532800
 DEFAULT_CACHE_DIR = LOCAL_ROOT / "cage-init" / "sources"
 DOWNLOAD_ATTEMPTS = 3
-#: The unit directories that control what a release is built from.
-BUILD_DIRECTORIES = ("macos", "scripts", "windows")
+BUILD_FILES = (
+    "LICENSE",
+    "macos/containerization.toml",
+    "macos/patches/vminitd-live-volume-root.patch",
+    "macos/patches/vminitd-mount-idmap.patch",
+    "macos/patches/vminitd-swift-6.4-entrypoint.patch",
+    "macos/swift-link-evidence.sh",
+    "scripts/_common.py",
+    "scripts/_macos.py",
+    "scripts/_macos_patches.py",
+    "scripts/_sources.py",
+    "scripts/_windows.py",
+    "scripts/cage_init.py",
+    "windows/_lcow_initrd.py",
+    "windows/build-lcow-initrd.py",
+    "windows/lcow-initrd.toml",
+    "windows/verify-lcow-initrd.py",
+)
 SNAPSHOT = "https://snapshot.debian.org"
 GO_RELEASES = "https://go.dev/dl/?mode=json&include=all"
 NOTICE_NAME = re.compile(r"(?i)(licen[cs]e|copying|notice|copyright|patents)([._-].*)?")
@@ -1074,16 +1090,14 @@ def _component_sources(
 
 
 def _build_files() -> Iterator[tuple[str, Path]]:
-    """The committed files of every build directory, never anything else beside them."""
-    tracked = tracked_files(UNIT_ROOT)
-    # The build scripts below are MIT licensed; their licence travels with them.
-    if UNIT_ROOT / "LICENSE" not in tracked:
-        raise SystemExit("LICENSE is not committed")
-    yield "build/LICENSE", UNIT_ROOT / "LICENSE"
-    for directory in BUILD_DIRECTORIES:
-        root = UNIT_ROOT / directory
-        for path in sorted(path for path in tracked if path.is_relative_to(root)):
-            yield f"build/{path.relative_to(UNIT_ROOT).as_posix()}", path
+    root = UNIT_ROOT.resolve()
+    for name in BUILD_FILES:
+        path = root / name
+        if not path.is_file():
+            raise SystemExit(f"missing release input: {name}")
+        if path.resolve() != path:
+            raise SystemExit(f"linked release input: {name}")
+        yield f"build/{name}", path
 
 
 def _notices_markdown(

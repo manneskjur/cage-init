@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import tarfile
 from pathlib import Path
 
 import _macos
@@ -194,6 +196,20 @@ def test_an_initfs_without_the_patched_vminitd_is_refused(tmp_path: Path) -> Non
 def _pinned_vminitd_checkout(root: Path) -> Path:
     """The pinned revision's guest agent and its tests: the only paths a patch may touch."""
     pins = _macos.load_pins()
+    if "TEST_SRCDIR" in os.environ:
+        # Bazel checks the digest. Check the archive revision against the builder pin.
+        runfiles = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
+        prefix = f"containerization-{pins['revision']}/"
+        with tarfile.open(runfiles / os.environ["CONTAINERIZATION_ARCHIVE"]) as archive:
+            paths = tuple(prefix + path for path in _macos_patches.PATCH_ALLOWED_PREFIXES)
+            for member in archive:
+                if member.name.startswith(paths):
+                    archive.extract(member, root, filter="data")
+        checkout = root / prefix
+        _git(checkout, "init", "-q")
+        _git(checkout, "add", "-A")
+        _git(checkout, "commit", "-qm", pins["revision"])
+        return checkout
     root.mkdir()
     _git(root, "init", "-q")
     _git(root, "remote", "add", "origin", pins["url"])
@@ -211,7 +227,7 @@ def _pinned_vminitd_checkout(root: Path) -> Path:
 
 
 def test_the_patches_apply_exactly_once_to_the_pinned_revision(tmp_path: Path) -> None:
-    """Needs network access to `apple/containerization`; the pin moves only with its patches."""
+    """The pin moves only with its patches."""
     checkout = _pinned_vminitd_checkout(tmp_path / "containerization")
     _macos_patches.apply_patches(checkout)
     for path in _macos_patches.patch_paths():
