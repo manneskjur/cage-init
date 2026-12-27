@@ -36,8 +36,19 @@ PATCH_MARKERS = {
 #: `macos test-patch` runs them as root in a privileged Linux container.
 PATCH_TEST_FILTER = "MountIDMappingTests|MountVolumeSubpathsTests|CageLiveVolumesTests"
 #: What upstream's Linux dev image installs for the Swift build beyond its base
-#: `swift` image (`images/linux-dev/Dockerfile`).
-PATCH_TEST_PACKAGES = ("libarchive-dev", "libbz2-dev", "liblzma-dev", "libssl-dev")
+#: `swift` image (`images/linux-dev/Dockerfile`), and `strace` for the startup test.
+PATCH_TEST_PACKAGES = ("libarchive-dev", "libbz2-dev", "liblzma-dev", "libssl-dev", "strace")
+#: Where `macos test-patch` leaves the startup trace, in the checkout.
+STARTUP_TRACE_FILE = ".local/vminitd-startup.trace"
+#: Traces the built `vminitd` starting without `/proc`, as it does as PID 1, and
+#: writes its system calls to `/tmp/startup.trace`. `--help` ends it after startup.
+STARTUP_TRACE = """\
+build="swift build --package-path vminitd --scratch-path /build/vminitd --product vminitd"
+$build
+unshare --mount --propagation private strace -f -qq -e trace=execve,mount,clone,clone3 \\
+  -o /tmp/startup.trace \\
+  sh -c 'umount -l /proc && exec "$0" --help' "$($build --show-bin-path)/vminitd" || true
+"""
 
 
 def patch_paths() -> tuple[Path, ...]:
@@ -160,10 +171,29 @@ def markers_in_file(path: Path, *, chunk_size: int = 1024 * 1024) -> set[bytes]:
     return found
 
 
+def startup_problems(trace: str) -> list[str]:
+    """Why a traced start of `vminitd` could crash: it mounts `/proc` too late.
+
+    Swift can trap in a thread that starts before `/proc` is mounted, so the
+    mount must come before the first thread, whichever would win a race.
+    """
+    _, started, calls = trace.partition('vminitd", ["')
+    if not started:
+        return ["the trace does not show vminitd starting"]
+    mounted = calls.find('"/proc", "proc"')
+    if mounted == -1:
+        return ["vminitd did not mount /proc"]
+    if re.search(r"\bclone3?\(", calls[:mounted]):
+        return ["vminitd started a thread before it mounted /proc"]
+    return []
+
+
 def test_script() -> str:
     """The script `macos test-patch` runs in the patched checkout, as root."""
     return (
         "set -euo pipefail; apt-get update -qq; "
         f"apt-get install -y -qq --no-install-recommends {' '.join(PATCH_TEST_PACKAGES)}; "
-        f"swift test --scratch-path /build/scratch --filter {shlex.quote(PATCH_TEST_FILTER)}"
+        f"swift test --scratch-path /build/scratch --filter {shlex.quote(PATCH_TEST_FILTER)}\n"
+        f"{STARTUP_TRACE}"
+        f"install -D -m 644 /tmp/startup.trace {STARTUP_TRACE_FILE}\n"
     )

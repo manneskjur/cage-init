@@ -803,6 +803,9 @@ def test_patch(args: argparse.Namespace) -> int:
         ],
         cwd=checkout,
     )
+    trace = (checkout / _macos_patches.STARTUP_TRACE_FILE).read_text(encoding="utf-8")
+    if errors := _macos_patches.startup_problems(trace):
+        raise SystemExit("; ".join(errors))
     return 0
 
 

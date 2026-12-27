@@ -117,6 +117,28 @@ def test_a_checkout_with_any_change_is_not_patched(tmp_path: Path) -> None:
         _macos_patches.apply_patches(tmp_path)
 
 
+_STARTED = '7 execve("/usr/bin/sh", ["sh", "-c", "exec \\"$0\\"", "/b/vminitd"], 0x1) = 0\n'
+_STARTED += "7 clone(child_stack=NULL, flags=SIGCHLD) = 8\n"
+_STARTED += '7 execve("/b/vminitd", ["/b/vminitd", "--help"], 0x1) = 0\n'
+_MOUNT = '7 mount("proc", "/proc", "proc", 0, "") = 0\n'
+_THREAD = "7 clone3({flags=CLONE_VM|CLONE_THREAD}, 88) = 9\n"
+
+
+@pytest.mark.parametrize(
+    ("trace", "error"),
+    [
+        (_STARTED + _MOUNT + _THREAD, None),
+        (_STARTED + _THREAD + _MOUNT, "started a thread before"),
+        (_STARTED + _THREAD.replace("clone3", "clone") + _MOUNT, "started a thread before"),
+        (_STARTED + _THREAD, "did not mount /proc"),
+        ("", "does not show vminitd starting"),
+    ],
+)
+def test_proc_must_be_mounted_before_the_first_thread(trace: str, error: str | None) -> None:
+    problems = _macos_patches.startup_problems(trace)
+    assert (problems == []) if error is None else (error in problems[0])
+
+
 def test_markers_are_found_across_read_boundaries(tmp_path: Path) -> None:
     marker = next(iter(_macos_patches.PATCH_MARKERS.values()))
     image = tmp_path / "initfs.ext4"

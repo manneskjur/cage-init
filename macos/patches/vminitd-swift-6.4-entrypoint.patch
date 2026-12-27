@@ -9,26 +9,64 @@ diff --git a/vminitd/Sources/vminitd/Application.swift b/vminitd/Sources/vminitd
  struct Application: AsyncParsableCommand {
      static let configuration = CommandConfiguration(
          commandName: "vminitd",
-@@ -35,7 +34,7 @@ struct Application: AsyncParsableCommand {
+@@ -35,7 +34,11 @@ struct Application: AsyncParsableCommand {
          defaultSubcommand: AgentCommand.self
      )
  
 -    static func main() async throws {
-+    static func run() async throws {
++    /// Everything that must happen on the main thread while it is still the
++    /// only one. It is synchronous so that no caller can move it to a thread of
++    /// Swift's concurrency pool. Returns the command to run, or nil when it
++    /// already ran.
++    static func launch() throws -> ParsableCommand? {
          setVersionMetadata(Self.versionMetadata())
  
          // Busybox-style: if invoked as .cz-init, run init mode directly.
-@@ -116,3 +115,13 @@ struct Application: AsyncParsableCommand {
+@@ -44,7 +47,7 @@ struct Application: AsyncParsableCommand {
+             let args = Array(CommandLine.arguments.dropFirst())
+             var command = try InitCommand.parse(args)
+             try command.run()
+-            return
++            return nil
+         }
+ 
+         // Swift has issues spawning threads if /proc isn't mounted,
+@@ -53,13 +56,7 @@ struct Application: AsyncParsableCommand {
+ 
+         // When running as PID 1 with a Musl-static build, Swift's runtime
+         // captures argc/argv as empty. Recover argv from /proc/self/cmdline.
+-        var command = try parseAsRoot(Self.procSelfArgv())
+-        if let asyncCommand = command as? AsyncParsableCommand {
+-            nonisolated(unsafe) var unsafeCommand = asyncCommand
+-            try await unsafeCommand.run()
+-        } else {
+-            try command.run()
+-        }
++        return try parseAsRoot(Self.procSelfArgv())
+     }
+ 
+     private static func versionMetadata() -> Logger.Metadata {
+@@ -116,3 +113,23 @@ struct Application: AsyncParsableCommand {
          return false
      }
  }
 +
 +/// The entry point is a separate type: Swift 6.4 resolves `@main` on an
 +/// `AsyncParsableCommand` to ArgumentParser's own `main()` instead of the
-+/// type's `static func main() async throws`, which would skip `run()`.
++/// type's `static func main() async throws`, which would skip `launch()`.
 +@main
 +enum Entrypoint {
 +    static func main() async throws {
-+        try await Application.run()
++        // Before the first `await`: an async call may move to another thread,
++        // and Swift cannot safely start threads until /proc is mounted.
++        guard var command = try Application.launch() else {
++            return
++        }
++        if let asyncCommand = command as? AsyncParsableCommand {
++            nonisolated(unsafe) var unsafeCommand = asyncCommand
++            try await unsafeCommand.run()
++        } else {
++            try command.run()
++        }
 +    }
 +}
