@@ -94,7 +94,9 @@ def test_every_component_contributes_its_sources_and_notices(tmp_path: Path) -> 
 def test_the_notices_index_names_every_component(tmp_path: Path) -> None:
     built = world(tmp_path)
     with tarfile.open(_package(built, tmp_path)) as archive:
-        index = archive.extractfile("NOTICES.md").read().decode()  # type: ignore[union-attr]
+        notices = archive.extractfile("NOTICES.md")
+        assert notices is not None
+        index = notices.read().decode()
     for component in ("hcsshim", "go", RUNC, "cage-kernel", "swift-static-sdk", "swift-sdk:musl"):
         assert f"## `{component}`" in index
     assert "`notices/hcsshim/LICENSE`" in index
@@ -272,7 +274,9 @@ def test_sdk_libraries_no_link_took_code_from_get_no_source(tmp_path: Path) -> N
 def test_the_notices_record_what_each_link_took_and_what_it_did_not(tmp_path: Path) -> None:
     built = world(tmp_path)
     with tarfile.open(_package(built, tmp_path)) as archive:
-        index = archive.extractfile("NOTICES.md").read().decode()  # type: ignore[union-attr]
+        notices = archive.extractfile("NOTICES.md")
+        assert notices is not None
+        index = notices.read().decode()
     section = index[index.index("## Link evidence: `macos`") :]
     assert (
         f"`{sources_fixture.sdk_path('libc.a')}`: vmexec: fork.lo, memcpy.lo; vminitd: memcpy.lo"

@@ -79,6 +79,13 @@ class SourceError(Exception):
     """One component's sources cannot be reconstructed."""
 
 
+def _contents(archive: tarfile.TarFile, member: tarfile.TarInfo) -> bytes:
+    stream = archive.extractfile(member)
+    if stream is None:
+        raise SourceError(f"{member.name} is not a file")
+    return stream.read()
+
+
 def fetch_url(url: str, destination: Path) -> None:
     """Download *url*, retrying only transport failures; content is checked by the caller."""
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
@@ -234,7 +241,7 @@ def git_archive(
         for member in archive:
             name = member.name.removeprefix(f"{prefix}/")
             if _is_notice(member, name):
-                data = archive.extractfile(member).read()  # type: ignore[union-attr]
+                data = _contents(archive, member)
                 assembly.add(component, f"notices/{slug}/{name}", data, notice=True)
                 found += 1
     if not found:
@@ -344,7 +351,7 @@ def _debian_copyright(files: Mapping[str, Path]) -> bytes:
                     member.name in {"debian/copyright", "./debian/copyright"}
                     or (not packaging and member.name.split("/", 1)[-1] == "debian/copyright")
                 ):
-                    return archive.extractfile(member).read()  # type: ignore[union-attr]
+                    return _contents(archive, member)
     raise SourceError("the source package carries no debian/copyright")
 
 
@@ -369,7 +376,7 @@ def go_source(assembly: Assembly, component: str, version: str) -> None:
         for member in archive:
             name = member.name.removeprefix("go/")
             if "/" not in name and _is_notice(member, name):
-                data = archive.extractfile(member).read()  # type: ignore[union-attr]
+                data = _contents(archive, member)
                 assembly.add(component, f"notices/go/{name}", data, notice=True)
                 found += 1
     if not found:
@@ -609,7 +616,7 @@ def sdk_contents(bundle: Path, triple: str = SWIFT_SDK_TRIPLE) -> SdkContents:
                 or (base.endswith(".pc") and "/pkgconfig/" in name)
                 or base in {"mimalloc-config-version.cmake", "bzlib.h"}
             ):
-                members[name] = archive.extractfile(member).read()  # type: ignore[union-attr]
+                members[name] = _contents(archive, member)
     try:
         sdk_json, sdk = next(
             (name, json.loads(data))
@@ -1009,7 +1016,7 @@ def bundle_files(bundle: Path, names: set[str]) -> dict[str, bytes]:
         for member in archive:
             name = member.name.removeprefix("./")
             if name in names and member.isfile():
-                found[name] = archive.extractfile(member).read()  # type: ignore[union-attr]
+                found[name] = _contents(archive, member)
     return found
 
 
@@ -1023,7 +1030,7 @@ def _dwarf_problems(
     with tarfile.open(archive) as opened:
         for member in opened:
             if member.isfile():
-                data = opened.extractfile(member).read()  # type: ignore[union-attr]
+                data = _contents(opened, member)
                 digests[member.name.split("/", 1)[-1]] = hashlib.md5(data).hexdigest()
     libraries = bundle_files(bundle, {check["path"] for check in checks})
     errors = []

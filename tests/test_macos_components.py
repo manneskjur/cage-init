@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
 import _macos
@@ -39,7 +40,7 @@ def _local_containerization() -> dict:
     }
 
 
-def checkout(root: Path, *, root_deps: list, vminitd_deps: list, artifacts: list = ()) -> Path:
+def checkout(root: Path, *, root_deps: list, vminitd_deps: list, artifacts: Sequence = ()) -> Path:
     for workspace, dependencies in ((".build", root_deps), ("vminitd/.build", vminitd_deps)):
         state = root / workspace / "workspace-state.json"
         state.parent.mkdir(parents=True, exist_ok=True)

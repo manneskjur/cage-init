@@ -101,7 +101,7 @@ def test_the_manifest_names_each_platform_its_digests_and_its_kernel(
 def test_sha256sums_covers_every_other_asset(tmp_path: Path, built: sources_fixture.World) -> None:
     release = package(tmp_path, built)
     lines = (release / cage_init.SHA256SUMS_ASSET).read_text(encoding="utf-8").splitlines()
-    listed = dict(reversed(line.split("  ", 1)) for line in lines)
+    listed = {name: digest for digest, name in (line.split("  ", 1) for line in lines)}
     assert set(listed) == set(cage_init.release_asset_names()) - {cage_init.SHA256SUMS_ASSET}
     assert all(listed[name] == _common.file_sha256(release / name) for name in listed)
     assert _sources.ASSET in listed

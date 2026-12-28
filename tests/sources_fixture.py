@@ -15,6 +15,7 @@ import subprocess
 import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import _macos
 import _macos_patches
@@ -36,9 +37,9 @@ FTS_SOURCE = b"/* NetBSD fts */\n"
 TAGS = (SWIFT_TAG, "1.1.6", "v1.2.5", "v1.3.1")
 
 
-def _tar(files: dict[str, bytes], *, compression: str = "gz") -> bytes:
+def _tar(files: dict[str, bytes], *, mode: Literal["w:", "w:gz", "w:xz"] = "w:gz") -> bytes:
     stream = io.BytesIO()
-    with tarfile.open(fileobj=stream, mode=f"w:{compression}") as archive:
+    with tarfile.open(fileobj=stream, mode=mode) as archive:
         for name, data in sorted(files.items()):
             info = tarfile.TarInfo(name)
             info.size = len(data)
@@ -108,7 +109,7 @@ def serve_debian(server: Server, source: str, version: str) -> dict[str, bytes]:
     files = {
         f"{source}_{upstream}.orig.tar.gz": _tar({f"{source}-{upstream}/COPYING": b"GPL\n"}),
         f"{source}_{noepoch}.debian.tar.xz": _tar(
-            {"debian/copyright": b"Files: *\nLicense: Apache-2.0\n"}, compression="xz"
+            {"debian/copyright": b"Files: *\nLicense: Apache-2.0\n"}, mode="w:xz"
         ),
     }
     checksums = "".join(
@@ -158,7 +159,7 @@ def serve_go(server: Server, version: str = GO_VERSION) -> None:
 def serve_kernel(server: Server, repository: str, *, schema: int = 3) -> dict[str, str]:
     """A cage-kernel release; returns the `[cage_kernel]` pins that admit it."""
     base = f"https://github.com/{repository}/releases/download/v{KERNEL_VERSION}/"
-    archive = _tar({"NOTICES.md": b"# kernel\n"}, compression="")
+    archive = _tar({"NOTICES.md": b"# kernel\n"}, mode="w:")
     manifest: dict = {"schema_version": schema, "version": KERNEL_VERSION, "platforms": {}}
     assets = {}
     if schema >= 3:
