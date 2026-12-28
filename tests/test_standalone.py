@@ -77,9 +77,18 @@ def test_the_test_suite_passes_in_a_copy_of_the_unit_alone(tmp_path: Path) -> No
         # which pytest refuses even when overridden on the command line.
         env={
             **{key: value for key, value in os.environ.items() if key != "PYTEST_ADDOPTS"},
-            # The Bazel interpreter gets pytest from its runfiles.
+            # The Bazel interpreter gets pytest from its runfiles. What the harness
+            # puts on the path of every interpreter stays first: on a Mac, the guard
+            # of the host's keychain.
             "PYTHONPATH": os.pathsep.join(
-                str(Path(p).absolute()) for p in sys.path if "site-packages" in Path(p).parts
+                [
+                    *filter(None, [os.environ.get("PYTHONPATH")]),
+                    *(
+                        str(Path(p).absolute())
+                        for p in sys.path
+                        if "site-packages" in Path(p).parts
+                    ),
+                ]
             ),
             "PYTHONDONTWRITEBYTECODE": "1",
         },
