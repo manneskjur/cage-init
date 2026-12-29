@@ -12,7 +12,7 @@ import _windows
 import cage_init
 import pytest
 import sources_fixture
-from lcow_initrd_payload import current_pins, make_payload
+from lcow_initrd_payload import HCSSHIM, KERNEL_RELEASE, kernel_record, make_payload
 
 pytestmark = pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd CLI is not installed")
 
@@ -50,7 +50,6 @@ def macos_payload(root: Path) -> Path:
 def built(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> sources_fixture.World:
     """Payloads whose pins the unit is (temporarily) pinned to, and their sources."""
     built = sources_fixture.world(tmp_path / "world")
-    monkeypatch.setattr(_windows, "load_pins", lambda: built.windows_pins)
     monkeypatch.setattr(_macos, "load_pins", lambda: built.macos_pins)
     return built
 
@@ -81,7 +80,7 @@ def test_the_manifest_names_each_platform_its_digests_and_its_kernel(
 ) -> None:
     release = package(tmp_path, built)
     manifest = json.loads((release / cage_init.MANIFEST_ASSET).read_text(encoding="utf-8"))
-    assert manifest["schema_version"] == cage_init.RELEASE_SCHEMA_VERSION == 2
+    assert manifest["schema_version"] == cage_init.RELEASE_SCHEMA_VERSION == 3
     archive = manifest["source_archive"]
     assert archive["name"] == _sources.ASSET
     assert archive["sha256"] == _common.file_sha256(release / _sources.ASSET)
@@ -94,7 +93,7 @@ def test_the_manifest_names_each_platform_its_digests_and_its_kernel(
     assert windows["initrd"]["sha256"] == _common.file_sha256(release / windows["initrd"]["name"])
     assert windows["kernel_sha256"] == "3" * 64
     assert windows["kernel_release"]["repository"] == "manneskjur/cage-kernel"
-    assert windows["sources"]["hcsshim"] == built.windows_pins["hcsshim"]
+    assert windows["sources"]["hcsshim"]["version"] == HCSSHIM["version"]
     assert "cage-kernel" in windows["components"]
 
 
@@ -111,17 +110,17 @@ def test_a_release_whose_sources_are_incomplete_is_not_packaged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     built = sources_fixture.world(tmp_path / "world", kernel_schema=2)
-    monkeypatch.setattr(_windows, "load_pins", lambda: built.windows_pins)
     monkeypatch.setattr(_macos, "load_pins", lambda: built.macos_pins)
     with pytest.raises(SystemExit, match="kernel modules: cage-kernel"):
         package(tmp_path, built)
     assert not (tmp_path / "release" / cage_init.MANIFEST_ASSET).exists()
 
 
-def test_a_windows_payload_from_other_pins_is_not_released(tmp_path: Path) -> None:
-    pins = current_pins() | {"hcsshim": {**current_pins()["hcsshim"], "tag": "v0.0.0"}}
-    payload = make_payload(tmp_path / "windows", pins=pins)
-    with pytest.raises(SystemExit, match="other pins"):
+def test_a_windows_payload_naming_two_kernels_is_not_released(tmp_path: Path) -> None:
+    payload = make_payload(
+        tmp_path / "windows", record=kernel_record(release={**KERNEL_RELEASE, "version": "0.0.1"})
+    )
+    with pytest.raises(SystemExit, match="different cage-kernel releases"):
         _windows.package_release(payload, tmp_path / "out")
 
 

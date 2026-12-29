@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Verify a Windows LCOW initrd payload written by `build-lcow-initrd.py`.
+"""Verify a Windows LCOW initrd payload.
 
 The payload must contain exactly the LCOW guest initrd, its records under
-`metadata/` and the licence notices `metadata/components.json` declares. The
-initrd must hold everything hcsshim's LCOW guest needs to boot with the kernel
-its `metadata/kernel.json` names, that kernel's modules included, and every
-file in it must be attributed to the component it came from.
+`metadata/`, and the licence notices and build files `metadata/components.json`
+declares. The initrd must hold everything hcsshim's LCOW guest needs to boot
+with the kernel its `metadata/kernel.json` names, that kernel's modules
+included, and every file in it must be attributed to the component it came from.
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _lcow_initrd import (
     COMPONENTS,
     INITRD,
-    INPUTS,
     KERNEL_RECORD,
     components_problems,
     notice_paths,
@@ -28,8 +27,8 @@ from _lcow_initrd import (
     read_initrd,
 )
 
-#: The payload files every build writes; the notices its components declare join them.
-REQUIRED = {INITRD, f"metadata/{INPUTS}", f"metadata/{KERNEL_RECORD}", f"metadata/{COMPONENTS}"}
+#: The payload files every build writes; `components.json` declares the others.
+REQUIRED = {INITRD, f"metadata/{KERNEL_RECORD}", f"metadata/{COMPONENTS}"}
 
 
 RELEASE_KEYS = ("repository", "version", "sha256sums_sha256", "manifest_sha256")
@@ -66,7 +65,9 @@ def verify(payload: Path) -> list[str]:
             return [f"{COMPONENTS} is unreadable: {exc}"]
         if errors := components_problems(components, None):
             return errors
-    expected = REQUIRED | (notice_paths(components) if isinstance(components, dict) else set())
+    expected = set(REQUIRED)
+    if isinstance(components, dict):
+        expected |= notice_paths(components) | set(components["recipe"])
     if files != expected:
         return [
             f"payload files differ: missing {sorted(expected - files)}, "

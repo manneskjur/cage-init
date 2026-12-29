@@ -8,9 +8,8 @@
 Every platform is named explicitly: `macos` (the ContainerKit arm64 vminit
 filesystem, with Cage's vminitd patches) and `windows` (the LCOW amd64 hcsshim
 initrd) are separate command groups, and a release always carries both. The
-Windows initrd is built on Linux by its recipe, `windows/build-lcow-initrd.py
---output DIR`; `windows verify` and `package-release` take that directory
-however it was produced.
+Windows initrd is built elsewhere; `windows verify` and `package-release` take
+the directory that holds it and its records.
 """
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ import _sources
 import _windows
 from _common import LOCAL_ROOT, UNIT_ROOT, file_record, file_sha256, repo_path
 
-RELEASE_SCHEMA_VERSION = 2
+RELEASE_SCHEMA_VERSION = 3
 MANIFEST_ASSET = "manifest.json"
 SHA256SUMS_ASSET = "SHA256SUMS"
 DEFAULT_RELEASE_DIR = LOCAL_ROOT / "cage-init" / "release"
@@ -120,7 +119,6 @@ def compile_scripts() -> None:
 def lint(_: argparse.Namespace) -> int:
     _macos.load_pins()
     _macos_patches.require_patches()
-    _windows._recipe_module("build-lcow-initrd")._pins()
     compile_scripts()
     print("cage-init lint passed")
     return 0

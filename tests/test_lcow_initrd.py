@@ -1,22 +1,18 @@
-"""The stdlib cpio/initrd module the LCOW initrd build and verifier share."""
+"""The cpio/initrd reader the LCOW initrd's records and verifier share."""
 
 from __future__ import annotations
 
-import gzip
 import stat
 from pathlib import Path
 
 import pytest
 from _lcow_initrd import (
     CPIO_NEWC_HEADER_LEN,
-    Entry,
-    cpio_newc,
-    gzip_bytes,
     iter_members,
     problems,
     read_initrd,
 )
-from lcow_initrd_payload import guest_entries
+from lcow_initrd_payload import Entry, cpio_newc, guest_entries, gzip_bytes
 
 MODULES = {
     "9p": (
@@ -49,20 +45,6 @@ def _modular_guest(*, without: frozenset[str] = frozenset()) -> dict[str, Entry]
         for path in paths:
             entries[f"lib/modules/6.6.0/kernel/{path}"] = Entry.file(b"ko", executable=False)
     return entries
-
-
-def test_equal_trees_serialise_to_equal_bytes_regardless_of_insertion_order() -> None:
-    entries = guest_entries()
-    reordered = dict(reversed(list(entries.items())))
-    assert cpio_newc(entries) == cpio_newc(reordered)
-    assert gzip_bytes(cpio_newc(entries)) == gzip_bytes(cpio_newc(reordered))
-
-
-def test_gzip_carries_no_timestamp() -> None:
-    first = gzip_bytes(b"payload")
-    assert first[4:8] == b"\0\0\0\0"
-    assert gzip.decompress(first) == b"payload"
-    assert gzip_bytes(b"payload") == first
 
 
 def test_members_round_trip_with_modes_and_data() -> None:
@@ -110,12 +92,6 @@ def test_name_beyond_the_archive_is_refused() -> None:
     archive = cpio_newc({"a-long-member-name": Entry.directory()}, trailer=False)
     with pytest.raises(ValueError, match="invalid cpio entry name"):
         list(iter_members(archive[: CPIO_NEWC_HEADER_LEN + 4]))
-
-
-@pytest.mark.parametrize("path", ["", "/init", "lib/../init"])
-def test_unsafe_paths_are_never_written(path: str) -> None:
-    with pytest.raises(ValueError, match="unsafe initrd path"):
-        cpio_newc({path: Entry.directory()})
 
 
 def test_complete_guest_for_a_builtin_driver_kernel_has_no_problems() -> None:

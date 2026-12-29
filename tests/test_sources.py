@@ -15,6 +15,7 @@ import _windows
 import cage_init
 import pytest
 import sources_fixture
+from lcow_initrd_payload import RECIPE
 from sources_fixture import RUNC, World, serve_sdk, world
 
 
@@ -47,14 +48,13 @@ def test_every_component_contributes_its_sources_and_notices(tmp_path: Path) -> 
             _macos.PINS_PATH,
             _macos.LINK_WRAPPER,
             *_macos_patches.patch_paths(),
-            _windows.PINS_PATH,
             _windows.RECIPE_DIR / "_lcow_initrd.py",
-            _windows.RECIPE_DIR / "build-lcow-initrd.py",
             _windows.RECIPE_DIR / "verify-lcow-initrd.py",
         }
         for module in (_common, _macos, _macos_patches, _sources, _windows, cage_init):
             recipe.add(Path(module.__file__).resolve())
         expected = {f"build/{path.relative_to(root).as_posix()}": path for path in recipe}
+        expected["build/windows/initrd/BUILD.bazel"] = built.windows_payload / RECIPE
         members = [m for m in archive if m.name.startswith("build/")]
         assert sorted(m.name for m in members) == sorted(expected)
         for member in members:
@@ -67,7 +67,7 @@ def test_every_component_contributes_its_sources_and_notices(tmp_path: Path) -> 
         "NOTICES.md",
         "components/macos.json",
         "components/windows.json",
-        f"sources/hcsshim-{commit}.tar.gz",
+        "sources/hcsshim.zip",
         f"sources/containerization-{commit}.tar.gz",
         f"sources/swift/swift-log-{commit}.tar.gz",
         f"sources/swift-sdk/swift-{commit}.tar.gz",
@@ -78,12 +78,11 @@ def test_every_component_contributes_its_sources_and_notices(tmp_path: Path) -> 
         "sources/debian/runc_1.1.5+ds1-1+deb12u1/runc_1.1.5+ds1-1+deb12u1.dsc",
         f"sources/cage-kernel-{sources_fixture.KERNEL_VERSION}-source-and-notices.tar",
         "notices/hcsshim/LICENSE",
-        "notices/hcsshim/vendor/example.com/dep/LICENSE",
+        f"notices/{_macos.CONTAINERIZATION}/vendor/example.com/dep/LICENSE",
         "notices/go/PATENTS",
         "notices/debian/runc_1.1.5+ds1-1+deb12u1/debian-copyright",
         "notices/debian/runc_1.1.5+ds1-1+deb12u1/runc.copyright",
         "build/scripts/_sources.py",
-        "build/windows/lcow-initrd.toml",
         "build/macos/containerization.toml",
         "build/LICENSE",
     ):
@@ -149,6 +148,33 @@ def test_a_git_component_must_resolve_to_its_recorded_commit(tmp_path: Path) -> 
         _sources.git_archive(
             assembly, "hcsshim", "https://example.invalid/x", "refs/tags/v1.3.1", commit="0" * 40
         )
+
+
+def test_a_go_module_must_match_the_checksum_it_was_linked_with(tmp_path: Path) -> None:
+    server = sources_fixture.Server()
+    record = sources_fixture.serve_module(server, "example.com/m", "v1.0.0", {"LICENSE": b"MIT\n"})
+    assembly = _sources.Assembly(fetch=server, cache=tmp_path / "c")
+    with pytest.raises(_sources.SourceError, match="not the linked h1:other"):
+        _sources.go_module_source(
+            assembly, "go-module:example.com/m=v1.0.0", record["module"], "v1.0.0", "h1:other"
+        )
+
+
+def test_a_go_module_without_a_licence_is_refused(tmp_path: Path) -> None:
+    server = sources_fixture.Server()
+    record = sources_fixture.serve_module(server, "example.com/m", "v1.0.0", {"m.go": b""})
+    assembly = _sources.Assembly(fetch=server, cache=tmp_path / "c")
+    with pytest.raises(_sources.SourceError, match="carries no licence notice"):
+        _sources.go_module_source(
+            assembly, "go-module:example.com/m=v1.0.0", record["module"], "v1.0.0", record["sum"]
+        )
+
+
+def test_a_payload_without_its_build_files_is_refused(tmp_path: Path) -> None:
+    built = world(tmp_path)
+    (built.windows_payload / RECIPE).unlink()
+    with pytest.raises(SystemExit, match=f"build file {RECIPE} is missing"):
+        _package(built, tmp_path)
 
 
 def test_a_debian_file_with_the_wrong_sha1_is_refused(tmp_path: Path) -> None:

@@ -1,25 +1,16 @@
-"""Read, write and inspect hcsshim LCOW initrd archives (gzip-compressed cpio newc).
-
-Standard library only: the Linux build imports this module on a build host
-where Cage itself is not installed.
-"""
+"""Read and inspect hcsshim LCOW initrd archives (gzip-compressed cpio newc)."""
 
 from __future__ import annotations
 
 import gzip
-import io
 import posixpath
 import re
 import stat
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
 from pathlib import Path
 
 CPIO_NEWC_HEADER_LEN = 110
 CPIO_TRAILER = "TRAILER!!!"
-# Every archive member carries this modification time, so equal trees produce
-# equal bytes (1980-01-01T00:00:00Z).
-ARCHIVE_EPOCH = 315532800
 
 MKFS_EXT4_PATHS = frozenset(
     {"bin/mkfs.ext4", "sbin/mkfs.ext4", "usr/bin/mkfs.ext4", "usr/sbin/mkfs.ext4"}
@@ -27,16 +18,17 @@ MKFS_EXT4_PATHS = frozenset(
 RUNC_PATHS = frozenset({"bin/runc", "sbin/runc", "usr/bin/runc", "usr/sbin/runc"})
 #: The payload: the initrd, plus the records under `metadata/`.
 INITRD = "initrd.img"
-INPUTS = "inputs.json"
 KERNEL_RECORD = "kernel.json"
 #: Where every distributed file of the initrd came from: `metadata/components.json`.
 COMPONENTS = "components.json"
-COMPONENTS_SCHEMA = 1
+COMPONENTS_SCHEMA = 2
 #: Licence notices captured at build time live under `metadata/notices/`.
 NOTICES_DIR = "notices"
+#: The build files that made the initrd live under `metadata/recipe/`.
+RECIPE_DIR = "recipe"
 #: The fields each kind of component must record, and their types.
 COMPONENT_KINDS: dict[str, dict[str, type]] = {
-    "git": {"url": str, "commit": str},
+    "go-module": {"module": str, "version": str, "sum": str},
     "go": {"version": str},
     "debian": {"source": str, "version": str, "packages": list, "notices": list},
     "cage-kernel": {
@@ -46,78 +38,11 @@ COMPONENT_KINDS: dict[str, dict[str, type]] = {
         "manifest_sha256": str,
         "source": dict,
     },
-    "generated": {"generator": str},
 }
-
-
-@dataclass(frozen=True, slots=True)
-class Entry:
-    """One archive member: a directory, a regular file or a symbolic link."""
-
-    mode: int
-    data: bytes = b""
-
-    @classmethod
-    def directory(cls) -> Entry:
-        return cls(stat.S_IFDIR | 0o755)
-
-    @classmethod
-    def file(cls, data: bytes, *, executable: bool) -> Entry:
-        return cls(stat.S_IFREG | (0o755 if executable else 0o644), data)
-
-    @classmethod
-    def symlink(cls, target: str) -> Entry:
-        return cls(stat.S_IFLNK | 0o777, target.encode("utf-8"))
 
 
 def _align4(offset: int) -> int:
     return (offset + 3) & ~3
-
-
-def _header(name: bytes, entry: Entry, inode: int) -> bytes:
-    fields = (
-        inode,
-        entry.mode,
-        0,  # uid
-        0,  # gid
-        2 if stat.S_ISDIR(entry.mode) else 1,
-        ARCHIVE_EPOCH,
-        len(entry.data),
-        0,
-        0,
-        0,
-        0,
-        len(name),
-        0,
-    )
-    return ("070701" + "".join(f"{field:08x}" for field in fields)).encode("ascii")
-
-
-def cpio_newc(entries: Mapping[str, Entry], *, trailer: bool = True) -> bytes:
-    """Serialise *entries* as root-owned cpio newc in path order, parents first."""
-    stream = io.BytesIO()
-    for inode, path in enumerate(sorted(entries), start=1):
-        if not path or path.startswith("/") or ".." in path.split("/"):
-            raise ValueError(f"unsafe initrd path: {path!r}")
-        _write(stream, path, entries[path], inode)
-    if trailer:
-        _write(stream, CPIO_TRAILER, Entry(0), 0)
-    return stream.getvalue()
-
-
-def _write(stream: io.BytesIO, path: str, entry: Entry, inode: int) -> None:
-    name = path.encode("utf-8") + b"\0"
-    raw = _header(name, entry, inode) + name
-    stream.write(raw + b"\0" * (_align4(len(raw)) - len(raw)))
-    stream.write(entry.data + b"\0" * (_align4(len(entry.data)) - len(entry.data)))
-
-
-def gzip_bytes(payload: bytes) -> bytes:
-    """Deterministic gzip: no timestamp or file name, fixed compression level."""
-    stream = io.BytesIO()
-    with gzip.GzipFile(fileobj=stream, mode="wb", compresslevel=9, mtime=0) as archive:
-        archive.write(payload)
-    return stream.getvalue()
 
 
 def iter_members(payload: bytes) -> Iterator[tuple[str, int, bytes]]:
@@ -129,8 +54,9 @@ def iter_members(payload: bytes) -> Iterator[tuple[str, int, bytes]]:
     offset = 0
     length = len(payload)
     while offset < length:
-        if payload[offset:].strip(b"\0") == b"":
-            return
+        if payload[offset] == 0:  # padding, between archives or at the end
+            offset += 1
+            continue
         header = payload[offset : offset + CPIO_NEWC_HEADER_LEN]
         if len(header) < CPIO_NEWC_HEADER_LEN or header[:6] not in {b"070701", b"070702"}:
             raise ValueError(f"invalid cpio newc header at offset {offset}")
@@ -157,30 +83,6 @@ def read_initrd(initrd: Path) -> dict[str, tuple[int, bytes]]:
     with gzip.open(initrd, "rb") as archive:
         payload = archive.read()
     return {name: (mode, data) for name, mode, data in iter_members(payload) if name != "."}
-
-
-def kernel_record(pins: Mapping[str, object], kernel: Mapping[str, object]) -> dict[str, object]:
-    """What `metadata/kernel.json` records: the kernel this initrd boots with.
-
-    *kernel* is the `platforms.windows` entry of the pinned cage-kernel
-    release's manifest. Cage refuses to pair this initrd with any other kernel.
-    """
-    release = pins["cage_kernel"]
-    content = kernel["content"]
-    modules = kernel["modules"]
-    if not isinstance(release, Mapping) or not isinstance(content, Mapping):
-        raise ValueError("the kernel release pin or manifest entry is malformed")
-    if not isinstance(modules, Mapping):
-        raise ValueError("the kernel manifest entry has no modules")
-    return {
-        "release": {
-            key: release[key]
-            for key in ("repository", "version", "sha256sums_sha256", "manifest_sha256")
-        },
-        "kernel_sha256": content["sha256"],
-        "modules_sha256": modules["sha256"],
-        "module_files": sorted(modules["files"]),  # type: ignore[call-overload]
-    }
 
 
 def problems(members: Mapping[str, tuple[int, bytes]], module_files: Iterable[str]) -> list[str]:
@@ -250,6 +152,15 @@ def components_problems(
     """
     if not isinstance(record, dict) or record.get("schema_version") != COMPONENTS_SCHEMA:
         return [f"{COMPONENTS} is not a schema {COMPONENTS_SCHEMA} object"]
+    recipe = record.get("recipe")
+    if (
+        not isinstance(recipe, list)
+        or not recipe
+        or not all(
+            isinstance(path, str) and path.startswith(f"metadata/{RECIPE_DIR}/") for path in recipe
+        )
+    ):
+        return [f"{COMPONENTS} lists no build files under metadata/{RECIPE_DIR}/"]
     components = record.get("components")
     files = record.get("files")
     if not isinstance(components, dict) or not components or not isinstance(files, dict):

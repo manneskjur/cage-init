@@ -10,16 +10,19 @@ every distributed file came from and that component's exact source reference.
     notices/<component>/...       licence notices, captured at build or read from source
     sources/...                   the exact sources, each verified by digest or commit
     build/{macos,windows,scripts}/...   this unit's build recipe and pins
+    build/windows/initrd/...      the build files that made the Windows initrd
 
 Nothing is taken on trust: Git sources must resolve to their recorded commit,
 Debian sources must match snapshot.debian.org's SHA-1 and their `.dsc`'s
-SHA-256, downloads must match their pinned digests, and the kernel modules'
+SHA-256, Go modules must match the checksums their programs were linked with,
+downloads must match their pinned digests, and the kernel modules'
 source must be the pinned `cage-kernel` release's own archive. Every component
 that cannot be reconstructed is named in one error; nothing is packaged then.
 """
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import http.client
@@ -34,6 +37,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,12 +64,14 @@ BUILD_FILES = (
     "scripts/_windows.py",
     "scripts/cage_init.py",
     "windows/_lcow_initrd.py",
-    "windows/build-lcow-initrd.py",
-    "windows/lcow-initrd.toml",
     "windows/verify-lcow-initrd.py",
 )
 SNAPSHOT = "https://snapshot.debian.org"
 GO_RELEASES = "https://go.dev/dl/?mode=json&include=all"
+GO_PROXY = "https://proxy.golang.org"
+#: Where a payload keeps the build files that made it, and where the archive does.
+RECIPE = "metadata/recipe/"
+RECIPE_MEMBERS = "build/windows/initrd/"
 NOTICE_NAME = re.compile(r"(?i)(licen[cs]e|copying|notice|copyright|patents)([._-].*)?")
 MAXIMUM_NOTICE_SIZE = 4 * 1024 * 1024
 #: What a component's sources are needed for, named in failures.
@@ -382,6 +388,54 @@ def go_source(assembly: Assembly, component: str, version: str) -> None:
     if not found:
         raise SourceError(f"{filename} carries no licence notice")
     assembly.references[component] = f"Go {version} source release"
+
+
+def _escaped(path: str) -> str:
+    """*path* as the module proxy spells it: `!` and lower case for each capital."""
+    return re.sub(r"[A-Z]", lambda match: f"!{match[0].lower()}", path)
+
+
+def module_zip_sum(archive: zipfile.ZipFile) -> str:
+    """The `h1:` checksum `go.sum` gives a module zip: a hash of its files' hashes.
+
+    https://pkg.go.dev/golang.org/x/mod/sumdb/dirhash#Hash1
+    """
+    lines = (
+        f"{hashlib.sha256(archive.read(name)).hexdigest()}  {name}\n"
+        for name in sorted(archive.namelist())
+    )
+    digest = hashlib.sha256("".join(lines).encode()).digest()
+    return f"h1:{base64.b64encode(digest).decode()}"
+
+
+def go_module_source(
+    assembly: Assembly, component: str, module: str, version: str, checksum: str
+) -> None:
+    """The Go module *module* at *version*, verified by its `go.sum` *checksum*."""
+    url = f"{GO_PROXY}/{_escaped(module)}/@v/{_escaped(version)}.zip"
+    data = assembly.read(url)
+    slug = component_slug(component)
+    prefix = f"{module}@{version}/"
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if (actual := module_zip_sum(archive)) != checksum:
+                raise SourceError(f"{url} has checksum {actual}, not the linked {checksum}")
+            for entry in archive.infolist():
+                name = entry.filename.removeprefix(prefix)
+                if (
+                    entry.file_size <= MAXIMUM_NOTICE_SIZE
+                    and NOTICE_NAME.fullmatch(name.rsplit("/", 1)[-1]) is not None
+                ):
+                    assembly.add(
+                        component, f"notices/{slug}/{name}", archive.read(entry), notice=True
+                    )
+    except zipfile.BadZipFile as exc:
+        raise SourceError(f"{url} is not a module zip") from exc
+    if not assembly.notices.get(component):
+        raise SourceError(f"{module} {version} carries no licence notice")
+    # The proxy's zip may be compressed anew; the checksum covers only its files.
+    assembly.add(component, f"sources/{slug}.zip", data, notice=False)
+    assembly.references[component] = f"Go module {module} {version} ({checksum})"
 
 
 # -- cage-kernel ---------------------------------------------------------------
@@ -1086,9 +1140,8 @@ def _component_sources(
         go_source(assembly, component, record["version"])
     elif kind == "cage-kernel":
         kernel_source(assembly, component, record)
-    elif kind == "generated":
-        assembly.sources.setdefault(component, []).append(f"build/{record['generator']}")
-        assembly.references[component] = f"written by {record['generator']}"
+    elif kind == "go-module":
+        go_module_source(assembly, component, record["module"], record["version"], record["sum"])
     elif kind == "swift-static-sdk":
         return swift_sdk_sources(assembly, component, record, evidence)
     else:
@@ -1226,6 +1279,13 @@ def package(
             json.dumps(record, indent=2, sort_keys=True).encode() + b"\n",
             notice=False,
         )
+        for member in record.get("recipe", []):
+            path = payload / member
+            if not path.is_file():
+                errors.append(f"{platform}: its build file {member} is missing")
+                continue
+            name = member.removeprefix(RECIPE)
+            assembly.add("build", f"{RECIPE_MEMBERS}{name}", path, notice=False)
         for name, component in record["components"].items():
             if components.setdefault(name, component) != component:
                 errors.append(f"{name}: recorded with different sources by two platforms")
@@ -1245,10 +1305,8 @@ def package(
             role = ROLES.get(component.get("kind", ""), "")
             errors.append(f"{name}: {role + ': ' if role else ''}{exc}")
             continue
-        # Generated files are this unit's; the SDK's notices are its libraries' projects'.
-        if component.get("kind") not in {"generated", "swift-static-sdk"} and not (
-            assembly.notices.get(name)
-        ):
+        # The SDK's notices are its libraries' projects'.
+        if component.get("kind") != "swift-static-sdk" and not assembly.notices.get(name):
             errors.append(f"{name}: no licence notice was found")
     if errors:
         raise SystemExit(

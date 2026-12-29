@@ -1,7 +1,7 @@
 ![Cage Init](cage-init.jpg)
 # Cage Init
 
-Cage Init builds guest filesystems for macOS on Apple silicon and Windows LCOW on amd64. The macOS build produces an ext4 image containing Apple's Containerization guest tools, with Cage's patches to the `vminitd` guest agent (`macos/patches/`) applied. The Windows build produces a compressed cpio initrd containing hcsshim guest tools and modules for its matching kernel.
+Cage Init builds guest filesystems for macOS on Apple silicon and Windows LCOW on amd64. The macOS build produces an ext4 image containing Apple's Containerization guest tools, with Cage's patches to the `vminitd` guest agent (`macos/patches/`) applied. The Windows guest is a compressed cpio initrd containing hcsshim guest tools and modules for its matching kernel.
 
 ## Releases and verification
 
@@ -23,12 +23,7 @@ The patches' own Swift tests stage real mounts, so they run as root in a privile
 uv run --script scripts/cage_init.py macos test-patch
 ```
 
-To build the Windows guest on amd64 Linux, use the pinned kernel and package inputs in `windows/lcow-initrd.toml`. The recipe needs the Go toolchain, C build tools, Git, dpkg-deb, and ext4 utilities.
-
-```sh
-python3 windows/build-lcow-initrd.py --output build/lcow
-python3 windows/verify-lcow-initrd.py --help
-```
+The Windows guest cannot be built from this repository. Download it from the [releases page](https://github.com/manneskjur/cage-init/releases). Each release's `source-and-notices.tar` holds the source of every component in it and, under `build/windows/`, the build files that made it.
 
 ## Licensing and contributions
 

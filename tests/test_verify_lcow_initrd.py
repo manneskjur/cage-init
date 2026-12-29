@@ -6,9 +6,10 @@ import importlib.util
 from pathlib import Path
 
 import pytest
-from _lcow_initrd import Entry
 from lcow_initrd_payload import (
+    RECIPE,
     RUNC_NOTICE,
+    Entry,
     components_record,
     guest_entries,
     kernel_record,
@@ -43,7 +44,7 @@ def test_unexpected_files_are_refused(tmp_path: Path, extra: str) -> None:
 
 @pytest.mark.parametrize(
     "missing",
-    ["initrd.img", "metadata/inputs.json", "metadata/kernel.json", "metadata/components.json"],
+    ["initrd.img", RECIPE, "metadata/kernel.json", "metadata/components.json"],
 )
 def test_missing_files_are_refused(tmp_path: Path, missing: str) -> None:
     payload = make_payload(tmp_path / "payload")
@@ -120,6 +121,6 @@ def test_an_attribution_must_name_a_recorded_component(tmp_path: Path) -> None:
 
 def test_a_malformed_component_is_refused(tmp_path: Path) -> None:
     components = components_record(guest_entries())
-    del components["components"]["hcsshim"]["commit"]
+    del components["components"]["hcsshim"]["sum"]
     errors = _verify()(make_payload(tmp_path / "payload", components=components))
     assert any("component hcsshim is malformed" in error for error in errors)

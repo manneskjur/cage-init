@@ -6,13 +6,13 @@ from bytes built here, and every Git URL is served by one local repository.
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import io
 import json
 import os
 import subprocess
 import tarfile
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -20,7 +20,14 @@ from typing import Literal
 import _macos
 import _macos_patches
 import _sources
-from lcow_initrd_payload import current_pins, make_payload
+from lcow_initrd_payload import (
+    HCSSHIM,
+    KERNEL_RELEASE,
+    components_record,
+    guest_entries,
+    kernel_record,
+    make_payload,
+)
 
 SWIFT_TAG = "swift-6.3-RELEASE"
 SDK_URL = (
@@ -62,7 +69,7 @@ class Server:
 
 
 def git_repository(root: Path) -> tuple[Path, str]:
-    """A repository with a licence, tagged with every tag the SDK rules ask for."""
+    """A repository with licences, tagged with every tag the SDK rules ask for."""
     root.mkdir(parents=True)
 
     # The user's own Git configuration (signing, hooks) must not reach the fixture.
@@ -156,8 +163,21 @@ def serve_go(server: Server, version: str = GO_VERSION) -> None:
     server.files[f"https://go.dev/dl/{filename}"] = source
 
 
+def serve_module(server: Server, module: str, version: str, files: dict[str, bytes]) -> dict:
+    """A Go module on the module proxy; returns the component that records it."""
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        for name, data in files.items():
+            archive.writestr(f"{module}@{version}/{name}", data)
+    with zipfile.ZipFile(stream) as archive:
+        checksum = _sources.module_zip_sum(archive)
+    path = module.replace("Microsoft", "!microsoft")
+    server.files[f"{_sources.GO_PROXY}/{path}/@v/{version}.zip"] = stream.getvalue()
+    return {"kind": "go-module", "module": module, "version": version, "sum": checksum}
+
+
 def serve_kernel(server: Server, repository: str, *, schema: int = 3) -> dict[str, str]:
-    """A cage-kernel release; returns the `[cage_kernel]` pins that admit it."""
+    """A cage-kernel release; returns what a payload records of it."""
     base = f"https://github.com/{repository}/releases/download/v{KERNEL_VERSION}/"
     archive = _tar({"NOTICES.md": b"# kernel\n"}, mode="w:")
     manifest: dict = {"schema_version": schema, "version": KERNEL_VERSION, "platforms": {}}
@@ -313,7 +333,6 @@ class World:
     server: Server
     repository: Path
     commit: str
-    windows_pins: dict
     macos_pins: dict
     windows_payload: Path
     macos_payload: Path
@@ -356,14 +375,17 @@ def world(
     *library_contents* (an empty archive otherwise)."""
     server = Server()
     repository, commit = git_repository(tmp_path / "upstream")
-    windows_pins = copy.deepcopy(current_pins())
-    windows_pins["hcsshim"]["commit"] = commit
-    windows_pins["cage_kernel"] = serve_kernel(
-        server, windows_pins["cage_kernel"]["repository"], schema=kernel_schema
+    kernel = serve_kernel(server, KERNEL_RELEASE["repository"], schema=kernel_schema)
+    hcsshim = serve_module(
+        server, HCSSHIM["module"], HCSSHIM["version"], {"LICENSE": b"MIT\n", "init/init.c": b""}
     )
     serve_debian(server, "runc", "1.1.5+ds1-1+deb12u1")
     serve_go(server)
-    windows_payload = make_payload(tmp_path / "windows", pins=windows_pins)
+    windows_payload = make_payload(
+        tmp_path / "windows",
+        record=kernel_record(release=kernel),
+        components=components_record(guest_entries(), hcsshim=hcsshim, kernel_release=kernel),
+    )
     macos_pins = {**_macos.load_pins(), "revision": commit}
     found = {
         _macos.CONTAINERIZATION: {"kind": "git", "url": macos_pins["url"], "commit": commit},
@@ -385,7 +407,6 @@ def world(
         server=server,
         repository=repository,
         commit=commit,
-        windows_pins=windows_pins,
         macos_pins=macos_pins,
         windows_payload=windows_payload,
         macos_payload=macos_payload(tmp_path / "macos", macos_pins, macos_components),
